@@ -133,6 +133,20 @@ driver averages over its own window lags a short request. Without NVML, with `CU
 a GPU NVML cannot find or a driver that reports neither figure, `energy` is `unmeasured` with the reason, and so is a
 case whose requests a resumed round's journal answered. No gate or score reads it.
 
+<a id="host-quiet"></a>
+
+**Host quiet** (`speed.host_quiet`, from crit-eval-v0.9.1; the `host_quiet` gate): an engine that computes on the
+host (its `host_bytes_per_pass` declares `cpu` bytes: a CPU expert tier) slows down with whatever else the host runs.
+Each speed case records `host_other_cpu_cores`, the CPU cores other processes kept busy while it ran. For such an
+engine a greedy, sampled or lower-context speed case measured while others held more than `max_other_cores` (1) waits
+up to `wait_seconds` (60) for them to hold at most that, read over 2 s windows, and is measured once more, its
+warmups included; the case records `host_quiet` (the limit, and `measured_again_after`: the cores before, the wait,
+the cores after it, whether the host quieted). The case's numbers are the second measurement's, never adjusted. The
+`host_quiet` gate fails when a measured speed or sampled speed case was still measured above the limit, naming each
+case and its cores: such an attempt is not certified, and is measured again with the host to itself. It is
+unmeasured where the host gives no CPU time, and passes for an engine that computes nothing on the host. A result
+of an earlier protocol has no such gate, so its status and verdict are unchanged.
+
 ## Sampled speed
 
 Real requests sample, and an engine that speculates only on greedy requests decodes them one token

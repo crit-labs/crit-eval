@@ -1,7 +1,7 @@
 """The speed parts of a run: greedy and sampled speed, the sampling check, held-out prompts, a wider draft and
 exactness against plain greedy."""
 from .jitter import heldout_prompt
-from .hostload import HostLoad
+from .hostload import HostLoad, contended, wait_for_quiet
 from ..limits import headroom
 from ..reports import metrics
 from .pin import CONTINUATIONS
@@ -31,6 +31,7 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
     this call's warmups and whose output counts for the repeatable gate."""
     tolerance = protocol["speed"]["extra_repetition"]["tolerance"]
     steady = protocol["speed"].get("steady_state")
+    quiet_rule = protocol["speed"].get("host_quiet")
     cases = {}
     stop_ids = set(prepared["stop_ids"])
     text = decode_text(info, continuations)
@@ -49,7 +50,10 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
             log(f"speed {case['id']}: skipped ({refused})")
             continue
         retried = None   # what stopped a first measurement of the case (protocol speed.disturbed)
-        for retry in (False, True):
+        quieted = None   # the wait for a quiet host before the case was measured again (protocol speed.host_quiet)
+        attempt = 0
+        while True:
+            retry, attempt = attempt > 0, attempt + 1
             try:
                 # Measured again, the case warms up anew: an earlier call's warmup no longer stands for it.
                 before = {} if retry else (warmed or {}).get(case["id"]) or {}
@@ -106,9 +110,12 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
                 # The GPU's energy over the measured requests (crit_eval.run.energy; reported, not judged).
                 drawn = energy.case(samples, len(prompt))
                 check_disturbed(case["id"], samples, disturbed_spread, other, memory=(memory, engine_memory(engine)))
+                if quieted is None and contended(info, other, quiet_rule):
+                    quieted = quiet_host(f"speed {case['id']}", other, quiet_rule, log)
+                    continue
                 break
             except Disturbed as error:
-                if retry:
+                if retried:
                     raise
                 # A first disturbance is measured once more, warmups included: an engine reopened in the same
                 # host can settle, then move again while its file-backed pages come back (protocol
@@ -146,6 +153,9 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
             "tool_calls": case_tool_calls(case, tokens, next(s for s in samples if not s["warmup"]), prepared),
             # CPU cores other processes kept busy during the case: engines computing on the host slow down with them.
             "host_other_cpu_cores": None if other is None else round(other, 2),
+            # An engine that computes on the host: the limit its case was held to, and the wait for a quiet host
+            # before it was measured again (protocol speed.host_quiet).
+            **host_quiet_record(info, quiet_rule, quieted),
             **({"energy": drawn} if drawn is not None else {}),
         }
         log(f"speed {case['id']}: decode {rate(summary['decode_tps'], 1)}"
@@ -159,6 +169,30 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
             after_first(cases[case["id"]])
             after_first = None
     return speed_summary(cases, protocol, warmups, repetitions, text)
+
+
+def quiet_host(label, other, rule, log):
+    """protocol speed.host_quiet: a case of an engine that computes on the host, measured while other processes held
+    `other` CPU cores, waits for the host to quiet (bounded) before it is measured once more. Returns what the
+    case records of it."""
+    log(f"{label}: other processes held {other:.1f} CPU cores (limit {rule['max_other_cores']:g}) while an engine "
+        f"that computes on the host was measured; waiting up to {rule['wait_seconds']:g} s for a quiet host")
+    waited = wait_for_quiet(rule)
+    log(f"{label}: " + ("the host is quiet" if waited["quiet"] else "the host is still busy")
+        + f" after {waited['waited_s']:g} s" + (f" ({waited['other_cpu_cores']:.1f} CPU cores)"
+                                                if waited["other_cpu_cores"] is not None else "")
+        + "; measuring the case once more")
+    return {"other_cpu_cores": round(other, 2), "waited_s": waited["waited_s"],
+            "other_cpu_cores_after_wait": waited["other_cpu_cores"], "quiet": waited["quiet"]}
+
+
+def host_quiet_record(info, rule, quieted):
+    """What a measured case records of protocol speed.host_quiet: for an engine that computes on the host, the
+    limit (max_other_cores) and the wait before it was measured again (None when it was not)."""
+    from .hostload import computes_on_host
+    if not rule or not computes_on_host(info):
+        return {}
+    return {"host_quiet": {"max_other_cores": float(rule["max_other_cores"]), "measured_again_after": quieted}}
 
 
 def distinct(outputs):
@@ -259,6 +293,7 @@ def run_sampled_speed(engine, info, prepared, protocol, warmups, repetitions, lo
                 and (sample.get("served") or {}).get("finish_reason", "length") == "length")
     more = rule.get("adaptive") or {}
     target, cap = float(more.get("target_se", 0.03)), int(more.get("max_repetitions", repetitions))
+    quiet_rule = protocol["speed"].get("host_quiet")
     cases = {}
     energy.measure_idle()
     for case in prepared["speed"]:
@@ -272,7 +307,10 @@ def run_sampled_speed(engine, info, prepared, protocol, warmups, repetitions, lo
             return case_request(case, "sampled_speed", protocol, sampling=sampled_request(settings, seed),
                                 logprobs=logprobs)
         retried = None   # what stopped a first measurement of the case (protocol speed.disturbed)
-        for retry in (False, True):
+        quieted = None   # the wait for a quiet host before the case was measured again (protocol speed.host_quiet)
+        attempt = 0
+        while True:
+            retry, attempt = attempt > 0, attempt + 1
             try:
                 samples = []
                 load = HostLoad().start()
@@ -320,9 +358,12 @@ def run_sampled_speed(engine, info, prepared, protocol, warmups, repetitions, lo
                 if len(full) >= 2:
                     check_disturbed(case["id"], full, disturbed_spread, other, key="round_ms",
                                     memory=(memory, engine_memory(engine)))
+                if quieted is None and contended(info, other, quiet_rule):
+                    quieted = quiet_host(f"sampled speed {case['id']}", other, quiet_rule, log)
+                    continue
                 break
             except Disturbed as error:
-                if retry:
+                if retried:
                     raise
                 # A first disturbance is measured once more, warmups included: an engine reopened in the same
                 # host can settle, then move again while its file-backed pages come back (protocol
@@ -335,6 +376,7 @@ def run_sampled_speed(engine, info, prepared, protocol, warmups, repetitions, lo
                              **({"measured_again": retried} if retried else {}),
                              "steady_state": steady_state(samples, steady, added, key="round_ms"),
                              "host_other_cpu_cores": None if other is None else round(other, 2),
+                             **host_quiet_record(info, quiet_rule, quieted),
                              # The case's relative standard error over its measured texts, the repetitions it took,
                              # and how many target_se would take at its spread.
                              "decode_se": error, "repetitions": repetitions + extra,

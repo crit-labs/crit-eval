@@ -34,7 +34,7 @@ show the change from an earlier result of the same model and suite.
 from pathlib import Path
 
 from ..limits import headroom
-from .. import load_json, protocol_series
+from .. import load_json, protocol_series, protocol_version
 from . import metrics
 from ..run.forks import describe, near_ties
 from ..limits.ceiling import best_rates
@@ -86,6 +86,7 @@ def _gates(result):
     gates.append(_sampling_gate(result))
     gates += _context_gates(result)
     gates.append(_concurrency_gate(result))
+    gates += _host_quiet_gate(result)
     if speculative and (exact or {}).get("status") == "unmeasured":
         gates.append({"name": "exactness", "state": "unmeasured", "detail": exact["reason"]})
     elif speculative and _exactness_mode(result) == "required":
@@ -158,6 +159,51 @@ def _concurrency_gate(result):
         return {"name": "concurrency", "state": "unmeasured",
                 "detail": "no batched reply compared with a serial one (no serial replies of the pool's speed cases)"}
     return {"name": "concurrency", "state": "pass", "detail": detail}
+
+
+# The protocol the host_quiet gate starts at: a result of an earlier one has no such gate.
+HOST_QUIET_SINCE = (0, 9, 1)
+
+
+def _host_quiet_gate(result):
+    """protocol speed.host_quiet: an engine that computes on the host is measured on a quiet host. Fails when a
+    measured speed or sampled speed case was still measured with more CPU cores held by other processes than its
+    limit (the attempt is not certified); [] for a result of an earlier protocol."""
+    from ..run.hostload import computes_on_host
+    try:
+        if protocol_version(result.get("protocol")) < HOST_QUIET_SINCE:
+            return []
+    except ValueError:
+        return []
+    if not computes_on_host(result.get("engine")):
+        return [{"name": "host_quiet", "state": "pass", "detail": "the engine computes nothing on the host"}]
+    busy, unread, judged = [], [], 0
+    for part, label in (("speed", "speed"), ("sampled_speed", "sampled speed")):
+        for cid, case in ((result.get(part) or {}).get("cases") or {}).items():
+            if case.get("status") != "measured" or not case.get("host_quiet"):
+                continue
+            cores, limit = case.get("host_other_cpu_cores"), case["host_quiet"]["max_other_cores"]
+            if cores is None:
+                unread.append(f"{label} {cid}")
+                continue
+            judged += 1
+            if cores > limit:
+                waited = case["host_quiet"].get("measured_again_after") or {}
+                busy.append(f"{label} {cid} {cores:.1f} CPU cores (limit {limit:g}"
+                            + (f"; {waited['other_cpu_cores']:.1f} before it was measured again after "
+                               f"{waited['waited_s']:g} s" if waited.get("other_cpu_cores") is not None else "")
+                            + ")")
+    if busy:
+        return [{"name": "host_quiet", "state": "fail",
+                 "detail": "other processes held the host's CPU while an engine that computes on it was measured, "
+                           "also after a wait for a quiet host: " + "; ".join(busy) + ". Measure again with the host "
+                           "to itself"}]
+    if unread or not judged:
+        return [{"name": "host_quiet", "state": "unmeasured",
+                 "detail": ("the host gives no CPU time for " + ", ".join(unread)) if unread
+                 else "no speed case measured"}]
+    return [{"name": "host_quiet", "state": "pass",
+             "detail": f"{judged} speed cases measured with the host's CPU quiet"}]
 
 
 def _sampling_gate(result):

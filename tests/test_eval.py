@@ -543,6 +543,7 @@ PROTOCOLS = {
     "crit-eval-v0.8.1": "fb2500d9278bd1e23cf3ad187cd63b378500f3e077d0f4415de0af442fc7df09",  # release 0.8.1: retrieval judges a reasoning model answer after a reasoning budget
     "crit-eval-v0.8.2": "5ccb432eea193b9e5474aa47b762f3946621b38b945680118bc23fa3fab806b8",  # release 0.8.2: speed judges a checkpoint's quantized activations by their measured allowance
     "crit-eval-v0.9.0": "4f5a69f495b56c277c2c49b203119cbd7100c22efa62b3d5c9d6a57c64378bbb",  # release 0.9.0: every request built from its case's one definition; the 16-bit baseline and canaries reported
+    "crit-eval-v0.9.1": "d02d72fe8e906865b3896b1235d64e60f66def79c3ea208476791ba3f80109ca",  # release 0.9.1: an engine that computes on the host is measured on a quiet host (host_quiet)
 }
 
 
@@ -2389,7 +2390,8 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(gates, {"coverage": "pass", "repeatable": "pass", "request_history": "pass",
                                      "prompt_cache": "unmeasured", "quality": "unmeasured", "sampling": "unmeasured",
                                  "capacity": "unmeasured", "retrieval": "unmeasured", "lower_context": "unmeasured",
-                                 "concurrency": "unmeasured", "generality": "unmeasured"})
+                                 "concurrency": "unmeasured", "generality": "unmeasured",
+                                 "host_quiet": "pass"})   # the mock computes nothing on the host
             self.assertIn("exactness reported: 2/2 cases equal plain greedy", current["notes"])
             self.assertIsNotNone(status.headline_decode(current["kpis"])["speed_of_light"])
             self.assertIsNotNone(current["kpis"]["ttft"]["fraction_of_floor"])
@@ -5052,6 +5054,61 @@ class ReferenceTests(unittest.TestCase):
             scored_text(ref, ids[:40], 4)
             self.assertTrue(any(".shard_" in key for key in gathered))
             self.assertTrue(ref.skeleton.layers[1].ple.ple_embedding.ngram_embedding.weight.is_meta)
+
+    def test_a_decoders_layer_zero_is_found_by_the_parameter_every_layer_has(self):
+        from crit_eval.quality.reference import decoder_anchor
+        dense = ["embed_tokens.weight"] + [f"layers.{i}.{p}" for i in range(3) for p in
+                                           ("self_attn.q_proj.weight", "input_layernorm.weight", "mlp.up_proj.weight")]
+        self.assertEqual(decoder_anchor(dense), "input_layernorm.weight")
+        # a hybrid: the linear layers' own norm is in fewer layers than the norm every layer has
+        hybrid = [f"layers.{i}.hc_norm.weight" for i in range(4)] + ["layers.0.linear_attn.norm.weight",
+                                                                      "layers.1.linear_attn.norm.weight"]
+        self.assertEqual(decoder_anchor(hybrid), "hc_norm.weight")
+        self.assertEqual(decoder_anchor(["embed.weight"]), "input_layernorm.weight")   # no layers named
+
+    @unittest.skipUnless(HAS_REFERENCE and importlib.util.find_spec("transformers.models.qwen3_moe"),
+                         "needs transformers with qwen3_moe")
+    def test_text_model_under_a_prefix_of_its_own_scores_like_the_model(self):
+        # A multimodal release's layout: the whole text model, its output head included, under a prefix of the
+        # checkpoint's own (language_model.), the experts stored per expert where the modeling code fuses them (the
+        # conversion mapping's patterns match the key below the prefix) and the head beside the decoder
+        # (language_model.lm_head, not under language_model.model.).
+        import torch
+        from safetensors.torch import save_file
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+        torch.manual_seed(0)
+        config = Qwen3MoeConfig(vocab_size=128, hidden_size=64, intermediate_size=64, moe_intermediate_size=32,
+                                num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                                num_experts=4, num_experts_per_tok=2, max_position_embeddings=256,
+                                tie_word_embeddings=False)
+        config._attn_implementation = "eager"
+        model = Qwen3MoeForCausalLM(config).float().eval()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.add_(torch.randn_like(param) * 0.05)
+
+        def save(folder):
+            tensors = {}
+            for name, value in model.state_dict().items():
+                stored = "language_model." + name
+                if name.endswith(("mlp.experts.gate_up_proj", "mlp.experts.down_proj")):
+                    stem = stored.rsplit(".", 1)[0]
+                    for e in range(config.num_experts):
+                        if name.endswith("gate_up_proj"):
+                            gate, up = value[e].chunk(2)
+                            tensors[f"{stem}.{e}.gate_proj.weight"] = gate.clone()
+                            tensors[f"{stem}.{e}.up_proj.weight"] = up.clone()
+                        else:
+                            tensors[f"{stem}.{e}.down_proj.weight"] = value[e].clone()
+                    continue
+                tensors[stored] = value.clone()
+            self.assertIn("language_model.lm_head.weight", tensors)
+            config.save_pretrained(folder)
+            save_file(tensors, Path(folder) / "model.safetensors", metadata={"format": "pt"})
+
+        ids = torch.randint(0, 128, (48,)).tolist()
+        with tempfile.TemporaryDirectory() as folder:
+            self.assert_scores_like_the_model(model, folder, ids, 8, save=save)
 
 
 class ReferenceDtLimitTest(unittest.TestCase):

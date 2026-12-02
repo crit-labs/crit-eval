@@ -4,6 +4,10 @@ Engines that compute on the host (CPU expert paths, host-side samplers) slow dow
 speed case can then fail the disturbed or lower_context checks without anything wrong in the engine. HostLoad
 reports how many CPU cores the rest of the machine kept busy over an interval: the host's busy CPU time minus this
 process's own, over the wall time. None where the host gives no total (other platforms) or on any read error.
+
+An engine that computes on the host (computes_on_host) is measured on a quiet host (protocol speed.host_quiet): a
+case during which other processes held more than max_other_cores is measured once more after the host quiets
+(wait_for_quiet, bounded), and a case still contended then fails the host_quiet gate. The numbers are never adjusted.
 """
 import os
 import time
@@ -58,3 +62,30 @@ def _replays():
     from .journal import active
     written = active()
     return written.replays if written is not None else 0
+
+
+def computes_on_host(info):
+    """Whether an engine computes on the host CPU: its facts' host_bytes_per_pass declares bytes the CPU computes
+    (`cpu`: a CPU expert tier)."""
+    found = (info or {}).get("host_bytes_per_pass")
+    return isinstance(found, dict) and bool(found.get("cpu"))
+
+
+def contended(info, other, rule):
+    """Whether a case measured with `other` CPU cores held by other processes needs a quiet host (protocol
+    speed.host_quiet): an engine that computes on the host, and more than max_other_cores."""
+    return bool(rule) and computes_on_host(info) and other is not None and other > float(rule["max_other_cores"])
+
+
+def wait_for_quiet(rule, sleep=None):
+    """Wait up to the rule's wait_seconds for other processes to hold at most max_other_cores, read over windows of
+    window_seconds. Returns {waited_s, other_cpu_cores (the last window's), quiet}."""
+    limit, bound, window = float(rule["max_other_cores"]), float(rule["wait_seconds"]), float(rule["window_seconds"])
+    waited = 0.0
+    while True:
+        load = HostLoad().start()
+        (sleep or time.sleep)(window)
+        cores, waited = load.cores(), waited + window
+        if cores is None or cores <= limit or waited >= bound:
+            return {"waited_s": round(waited, 1), "other_cpu_cores": None if cores is None else round(cores, 2),
+                    "quiet": cores is None or cores <= limit}

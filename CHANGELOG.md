@@ -9,6 +9,65 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-02
+
+### Overview
+
+crit-eval 0.9.1 releases protocol crit-eval-v0.9.1, in the 0.9 series: its results compare with v0.9.0 ones, and data
+prepared under v0.9.0 stays valid. It adds one gate, `host_quiet`: an engine that computes on the host (a CPU expert
+tier) is measured on a quiet host. A speed case measured while other processes held more than one CPU core waits up
+to 60 s for the host to quieten and is measured again, and the gate fails a case that stayed contended, so such an
+attempt is not certified. Measured numbers are never adjusted, and an engine that computes nothing on the host is
+measured exactly as before. The reference now finds the decoder's prefix and output head through crit's checkpoint
+view, and its 16-bit baseline's dtype as crit Core reads it, both verified identical on every local checkpoint; it
+also reads checkpoints that keep their whole text model under a prefix of their own (a multimodal release's
+`language_model.`), which it could not load before. crit 0.26.0 ships with crit-eval 0.9.1, which needs crit-core and
+crit-models 0.26.0 or later.
+
+### Added
+
+- Protocol `speed.host_quiet` and the `host_quiet` gate (protocol id `crit-eval-v0.9.1`, in the 0.9 series: results
+  compare with v0.9.0's). An engine that computes on the host (its `host_bytes_per_pass` declares `cpu` bytes, a CPU
+  expert tier) slows down with whatever else the host runs. A greedy, sampled or lower-context speed case of such an
+  engine, measured while other processes held more than 1 CPU core, waits up to 60 s for a quiet host (read over
+  2 s windows) and is measured once more, warmups included; the case records the wait (`host_quiet`). The gate fails
+  when a measured speed or sampled speed case was still contended, naming each case and its cores, so such an
+  attempt is not certified; it is unmeasured where the host gives no CPU time and passes for an engine that computes
+  nothing on the host. Measured numbers are never adjusted: a case's numbers are its last measurement's.
+  **Effect on existing results:** a result of v0.9.0 or earlier has no `host_quiet` gate, so its status and verdict
+  are unchanged; under v0.9.1 an engine that computes nothing on the host gets the gate as a pass and is measured
+  exactly as before. Two Nemotron Super VL candidates (CPU expert tier, 6-core host) were measured with other
+  processes holding 4.1 to 5.8 cores on every speed case; under v0.9.1 each such case would have been measured again
+  after a wait, and failed the gate had the host stayed busy. Tests: tests/test_eval_host_quiet.py.
+
+### Changed
+
+- The reference's 16-bit baseline dtype (`sixteen_bit_dtype`) reads the config's dtype as crit Core does
+  (`ModelConfig.dtype`: the text section, `text_config` or `llm_config`, over the root, `dtype` before `torch_dtype`)
+  instead of parsing config.json itself. Verified identical, before and after, on every local checkpoint (the 12
+  folders and the GGUF under /llm/models, crit's 8 test manifests) and on the 125 checkpoints crit-eval's own tests build, so no protocol
+  bump. A config this change would read differently, and that none of those has: one whose root states `dtype` while
+  its text section states another `torch_dtype` (the root's now wins), or whose dtype sits under `llm_config`
+  (now read). Test: tests/test_eval_qualification.py.
+
+- The reference finds the decoder's prefix and the output head through crit's checkpoint view
+  (`crit_models.checkpoint.CheckpointView.decoder_prefix`, `head_key`) instead of scoring prefixes itself. Layer 0
+  is found by the modeling code's parameter that every decoder layer has (`decoder_anchor`), spelled as the
+  checkpoint stores it through transformers' renamings, so a checkpoint in the model's original layout (DeepSeek's
+  `layers.0.attn_norm`) is found too. A head the view does not find falls back to the renamings, as before; a GGUF
+  keeps its own prefix. `TensorCheckpoint.prefix` is removed. Verified identical, before and after, on every local
+  checkpoint the reference builds (the 12 folders under /llm/models and crit's 8 test manifests: prefix, head and
+  the set of stored tensors it reads) and on every reference crit-eval's tests build, so no protocol bump.
+
+### Fixed
+
+- The reference reads a checkpoint that keeps its whole text model under a prefix of its own (a multimodal release's
+  `language_model.`): transformers' conversion mapping matches a stored key below that prefix (experts stored per
+  expert where the modeling code fuses them), and the output head is found under a leading part of the decoder's
+  prefix (`language_model.lm_head` beside `language_model.model.`). Only checkpoints the reference could not load
+  before take the new paths; every other checkpoint reads the same tensors, so results stay comparable. Test:
+  tests/test_eval.py's `test_text_model_under_a_prefix_of_its_own_scores_like_the_model`.
+
 ## [0.9.0] - 2026-11-27
 
 ### Overview
