@@ -261,6 +261,15 @@ class ReferencePassTests(unittest.TestCase):
             # A config that declares none: the stored tensors decide (these store FP32 only: none)
             undeclared = tiny_checkpoint(Path(temp) / "undeclared", dtype=None)
             self.assertIsNone(reference.sixteen_bit_dtype(undeclared))
+            # Read as Core reads the config: a text section's dtype over the root's, text_config or llm_config
+            for section, root, key, text, want in (("text_config", "float32", "dtype", "float16", "float16"),
+                                                   ("llm_config", None, "torch_dtype", "bfloat16", "bfloat16"),
+                                                   ("llm_config", "float16", None, None, "float16")):
+                nested = tiny_checkpoint(Path(temp) / f"{section}-{root}-{text}", dtype=root)
+                config = json.loads((nested / "config.json").read_text())
+                config[section] = {key: text} if key else {}
+                (nested / "config.json").write_text(json.dumps(config))
+                self.assertEqual(reference.sixteen_bit_dtype(nested), want, (section, root, text))
             header = lambda dtype, *shape: type("Header", (), {"dtype": dtype, "shape": shape})()
             self.assertEqual(reference.stored_sixteen_bit([header("BF16", 4, 4), header("F32", 4)]), "bfloat16")
             self.assertEqual(reference.stored_sixteen_bit([header("F16", 4, 4), header("BF16", 4)]), "float16")

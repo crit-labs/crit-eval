@@ -130,6 +130,23 @@ def _host_memory():
     return int(status.total)
 # What a forward that cannot resume a stored cache raises.
 RESUME_ERRORS = (RuntimeError, NotImplementedError, TypeError, ValueError, AttributeError)
+# The tensor a pre-norm decoder layer stores, the anchor its layer 0 is found by where every layer has it.
+ANCHOR = "input_layernorm.weight"
+
+
+def decoder_anchor(names):
+    """The modeling code's layer-0 parameter a decoder's layer 0 is found by, from its parameter names (layers.N.*):
+    the one the most layers have (in a pre-norm decoder its input norm), ANCHOR first among equals, then a norm
+    weight, then by name; ANCHOR where no layers.0 parameter is named."""
+    counts = {}
+    for name in names:
+        found = re.match(r"layers\.\d+\.(.+)$", name)
+        if found:
+            counts[found.group(1)] = counts.get(found.group(1), 0) + 1
+    zero = [name[len("layers.0."):] for name in names if name.startswith("layers.0.")]
+    if not zero:
+        return ANCHOR
+    return min(zero, key=lambda part: (-counts[part], part != ANCHOR, not part.endswith("norm.weight"), part))
 
 
 def torch_paths_on_cpu(model):
@@ -209,27 +226,24 @@ def _meta_parameters():
 
 def sixteen_bit_dtype(model):
     """The 16-bit dtype the baseline computes in, one of SIXTEEN_BITS, by one rule:
-    1. the dtype the checkpoint's config declares (its text config's, else its own dtype or torch_dtype): that one
-       where it is 16-bit, none where it declares another (an FP32 checkpoint has no 16-bit baseline);
+    1. the dtype the checkpoint's config declares, as Core reads it (crit_core.model.ModelConfig.dtype: the text
+       section, text_config or llm_config, over the root, dtype before torch_dtype): that one where it is 16-bit,
+       none where it declares another (an FP32 checkpoint has no 16-bit baseline);
     2. a config that declares none (a GGUF's derived config, a config without the key): the 16-bit float type the
        stored tensors hold the most elements in (BF16, else F16; GGUF's and safetensors' type names), as the
        checkpoint's converter wrote them from the model's own weights (stored_sixteen_bit);
     3. no 16-bit tensor stored, but quantized ones (a GGUF whose norms are F32 and every matrix a block type):
        bfloat16, the 16-bit dtype crit's engines compute in.
     None where none applies (only 32- or 64-bit floats stored), or the checkpoint cannot be read."""
-    import json
     try:
-        from crit_core.model import CONFIG_NAME, open_model
+        from crit_core.model import open_model
         source = open_model(model)
-        source.config()
-        data = json.loads(source.files.read(CONFIG_NAME))
+        value = source.config().dtype
     except Exception:   # a model it cannot read: no baseline, and the stored record says why
         return None
-    for scope in (data.get("text_config") or {}, data):
-        value = scope.get("dtype") or scope.get("torch_dtype")
-        if value:
-            value = str(value).removeprefix("torch.")
-            return value if value in SIXTEEN_BITS else None
+    if value:
+        value = str(value).removeprefix("torch.")
+        return value if value in SIXTEEN_BITS else None
     try:
         return stored_sixteen_bit(source.weights.tensors.values())
     except Exception:   # headers it cannot read: no baseline
@@ -574,14 +588,29 @@ class StreamingReference:
         self.built = [{name: buffer for name, buffer in layer.named_buffers() if not buffer.is_meta}
                       for layer in self.skeleton.layers]
         self.names = dict(self.skeleton.state_dict(keep_vars=True))
-        self.prefix = self.checkpoint.prefix(self.names)
+        self.renamed = self._renamed()
+        # The decoder's prefix and output head as crit's checkpoint view finds them (crit_models.checkpoint), by
+        # layer 0's anchor in the checkpoint's own spelling (transformers' renamings: a checkpoint in the model's
+        # original layout); a GGUF is presented under its own prefix.
+        from crit_core.model import open_model
+        from crit_models.checkpoint import CheckpointView
+        self.view = CheckpointView(open_model(model).config(), list(self.checkpoint.where))
+        anchor = decoder_anchor(self.names)
+        stored = self._key("layers.0." + anchor, "")
+        self.anchor = stored.split("layers.0.", 1)[1] if "layers.0." in stored else anchor
+        if isinstance(self.checkpoint, TensorCheckpoint):
+            try:
+                self.prefix = self.view.decoder_prefix(self.anchor)
+            except ValueError as error:
+                raise KeyError(f"cannot find the decoder layer prefix in the checkpoint: {error}") from None
+        else:
+            self.prefix = self.checkpoint.prefix(self.names)
         self.configs = list({id(c): c for m in self.skeleton.modules() for c in [getattr(m, "config", None)]
                              if c is not None and hasattr(c, "_attn_implementation")}.values())
         # The long texts' attention: chunked_attention with sdpa's masks, or for attention with sinks
         # chunked_sink_attention (the modeling code's eager attention in blocks of rows) with eager's.
         self.chunked = CHUNKED_SINKS if _sink_attention(self.skeleton) else CHUNKED
         self.converted, self.members = self._conversions()
-        self.renamed = self._renamed()
         self.tables = {}
         # Decoder layers' stored tensors by layer, and the read of the next layer under way (Checkpoint.stage).
         self.layer_keys, self.ahead, self.reader, self.host = None, None, None, None
@@ -668,6 +697,11 @@ class StreamingReference:
                 base = source = key
             renamed, pattern = rename_source_key(source, renamings, converters,
                                                  self.skeleton.base_model_prefix, self.names)
+            if (pattern is None or renamed not in self.names) and self.prefix and source.startswith(self.prefix):
+                # a checkpoint that keeps the text model under a prefix of its own (a multimodal release's
+                # language_model.): the conversion mapping's patterns match the key below it
+                renamed, pattern = rename_source_key(source[len(self.prefix):], renamings, converters,
+                                                     self.skeleton.base_model_prefix, self.names)
             if pattern is None or renamed not in self.names:
                 continue
             converter = next(c for c in converters if pattern in c.source_patterns)
@@ -947,7 +981,7 @@ class StreamingReference:
         """The input activation formats the checkpoint declares for the text model's matrices and the output head
         (crit_eval.limits.schemes.activations), sorted; empty for a checkpoint that declares none (weight-only schemes,
         plain weights, a GGUF). SchemeError for a declared form crit does not emulate."""
-        head = self._key("lm_head.weight", "")[: -len(".weight")]
+        head = self._head_key()[: -len(".weight")]
         return sorted({declared[0] for base in self.members if base.startswith(self.prefix) or base == head
                        for declared in [self._activations(base)] if declared})
 
@@ -1684,10 +1718,17 @@ class StreamingReference:
                 outputs[t].append(out.to("cpu"))
         return outputs
 
+    def _head_key(self):
+        """The output head's stored key as crit's checkpoint view finds it: lm_head.weight at the checkpoint's root,
+        else under a leading part of the decoder's prefix (a multimodal release's language_model.lm_head beside
+        language_model.backbone.); where none is stored under those names, where transformers' renamings find it."""
+        found = self.view.head_key(self.anchor)
+        return found if found is not None else self._key("lm_head.weight", "")
+
     def _head(self, valid_vocab):
         """(the output head [valid_vocab, hidden] in FP32 on the device, the final logit soft-cap or None)."""
         self.tables.clear()
-        stored = self._key("lm_head.weight", "")
+        stored = self._head_key()
         tied = not _stored_tensor(self.checkpoint, stored) and getattr(self.config, "tie_word_embeddings", False)
         embedding = next(name for name, module in self.skeleton.named_modules()
                          if module is self.skeleton.get_input_embeddings())

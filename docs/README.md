@@ -42,8 +42,9 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   with `--exactness required`, speculative output equals plain greedy; sampled tokens follow the
   model's sampling distribution ([sampling](MEASUREMENTS.md#sampling-check)); against a baseline (normally the
   run's first candidate, whose stage 1 measured them), the held-out prompts keep up (generality); requests served at
-  once decode what each decodes alone and ran together (concurrency). A failing gate blocks qualification whatever
-  the speed.
+  once decode what each decodes alone and ran together (concurrency); an engine that computes on the host was
+  measured on a quiet one ([host_quiet](MEASUREMENTS.md#host-quiet), from crit-eval-v0.9.1). A failing gate blocks
+  qualification whatever the speed.
 - **Goals and KPIs:** decode, prefill, time to first token and the long-context scores, each
   against its physical [limit](MEASUREMENTS.md#limits); quality as the share of the drift budget
   the worst set uses. crit-eval states each goal with the fraction of its limit reached and its run-to-run
@@ -426,7 +427,8 @@ which crit-eval 0.6.0 kept; crit-eval 0.6.1 kept `crit-eval-v0.6.0`, and the cha
 crit-eval 0.8.1 kept `crit-eval-v0.8.1` (no release kept `crit-eval-v0.8.0`); the changes since ran under
 `crit-eval-v0.8.2`, which crit-eval 0.8.2 kept; the changes since ran under `crit-eval-v0.8.3` and then
 `crit-eval-v0.9.0`, which starts a new series (every request built from its case's one definition, so the concurrency
-part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`).
+part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`);
+the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)
@@ -487,7 +489,9 @@ Measure again when the device is quiet; `--keep-disturbed` finishes the round an
 shorter than 100 ms are not judged, since timer jitter dominates them. Each speed case records
 `host_other_cpu_cores`, the CPU cores other processes kept busy while it ran (host busy time minus
 crit-eval's own process); the disturbed message and a failed `lower_context` gate name it, since engines
-that compute on the host slow down with other programs. Each speed case also records `energy`, the GPU's joules per
+that compute on the host slow down with other programs. For such an engine a case measured with more than one core
+held by others waits for a quiet host and is measured once more, and the `host_quiet` gate fails a case still
+contended then ([host quiet](MEASUREMENTS.md#host-quiet)). Each speed case also records `energy`, the GPU's joules per
 prompt and per output token and its average and peak watts, and the result's `energy` how they were read and the
 device's idle draw before the suite ([speed](MEASUREMENTS.md#speed); reported, not judged).
 

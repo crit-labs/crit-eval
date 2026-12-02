@@ -1,7 +1,6 @@
 """The checkpoint the reference reads its weights from: safetensors read in staged spans, PyTorch state dicts and
 ONNX exports behind one tensor interface, and the text config the modeling code is built from."""
 import math
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +19,6 @@ STAGE_GAP = 1 << 20
 STAGE_READ = 64 << 20
 STAGE_THREADS = 4
 STAGE_LIMIT = 8 << 30
-LAYER_ZERO = re.compile(r"(?:^|(?<=\.))layers\.0\.")
 
 
 def _read_spans(reads, threads=None, random=True):
@@ -116,17 +114,6 @@ class TensorCheckpoint:
     def fit(self, key, tensor, shape):
         """The tensor as the module stores it: Hugging Face checkpoints keep the modeling code's shapes."""
         return tensor
-
-    def prefix(self, names=()):
-        """The prefix of the text model's tensors: of the candidates the checkpoint's decoder layer 0 tensors give
-        (vision towers and draft layers have their own), the one under which most of `names` (the modeling code's
-        parameter names, such as layers.0.mlp.gate.weight) are stored."""
-        candidates = {key[: match.start()] for key in self.where for match in [LAYER_ZERO.search(key)] if match}
-        names = list(names) or ["layers.0.input_layernorm.weight"]
-        scored = sorted(((sum(_stored_tensor(self, p + n) for n in names), p) for p in candidates), reverse=True)
-        if not scored or scored[0][0] == 0:
-            raise KeyError("cannot find the decoder layer prefix in the checkpoint")
-        return scored[0][1]
 
     def dense(self, base, device):
         """FP32 weight for module path `base` (without the .weight suffix)."""
