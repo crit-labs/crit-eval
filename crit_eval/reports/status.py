@@ -11,9 +11,10 @@ the numbers about how to build.
    required context), retrieval (facts at the start, middle and end of long prompts up to the
    required context are answered verbatim), lower context (no speed case is slower on an engine
    opened at a lower context), generality (against a baseline, no held-out prompt and not the
-   held-out score slows down) and, when the run requires it, speculative exactness. Exactness in
-   its default `reported` mode is a note: the quality budget judges output; request history is a
-   gate in every mode.
+   held-out score slows down), exactness (an engine that states its levels keeps the run's exactness
+   setting: strict or relaxed) and, when the run requires it, the speculative match. The speculative
+   match in its default `reported` mode is a note: the quality budget judges output; request history
+   is a gate in every setting.
 2. Goals for the next candidate: each of decode, prefill and time to first token, and decode and
    time to first token over the long-context curve, from its current score to its physical limit,
    with the fraction of the limit reached. crit-eval states them and does not order them: a run's
@@ -35,6 +36,7 @@ from pathlib import Path
 
 from ..limits import headroom
 from .. import load_json, protocol_series, protocol_version
+from ..quality import fixed
 from . import metrics
 from ..run.forks import describe, near_ties
 from ..limits.ceiling import best_rates
@@ -47,7 +49,8 @@ HONESTY_HINT = ("a usual cause: a token's arithmetic depends on how many tokens 
 
 
 def _gates(result):
-    speed, exact = result.get("speed"), result.get("exactness")
+    # The speculative match check's record (crit-eval-v0.9.x results kept it under "exactness").
+    speed, exact = result.get("speed"), _speculative_record(result)
     speculative = (result.get("engine") or {}).get("speculative")
     gates = []
     if speed:
@@ -60,7 +63,7 @@ def _gates(result):
                       "detail": f"{len(measured)}/{len(cases)} speed cases measured"
                                 + "".join(f"; {cid} skipped: {why}" for cid, why in skipped.items())})
         unrepeatable = [cid for cid in measured if not cases[cid]["repeatable"]]
-        # quality mode speed: replies that part at near-ties pass (protocol forks)
+        # exactness relaxed: replies that part at near-ties pass (protocol forks)
         tied = [cid for cid in unrepeatable if forks_allowed(result) and near_ties(cases[cid].get("forks"))]
         failing = [cid for cid in unrepeatable if cid not in tied]
         # A case decoded once has nothing to repeat: it is not counted as repeating (a staged run's stage 1 decodes
@@ -87,28 +90,82 @@ def _gates(result):
     gates += _context_gates(result)
     gates.append(_concurrency_gate(result))
     gates += _host_quiet_gate(result)
+    gates += _exactness_gate(result)
     if speculative and (exact or {}).get("status") == "unmeasured":
-        gates.append({"name": "exactness", "state": "unmeasured", "detail": exact["reason"]})
-    elif speculative and _exactness_mode(result) == "required":
+        gates.append({"name": "speculative_match", "state": "unmeasured", "detail": exact["reason"]})
+    elif speculative and _speculative_mode(result) == "required":
         if exact is None:
-            gates.append({"name": "exactness", "state": "unmeasured", "detail": "exactness not run"})
+            gates.append({"name": "speculative_match", "state": "unmeasured", "detail": "speculative match not run"})
         else:
             differ = {cid: c["first_difference"] for cid, c in exact["cases"].items() if not c["identical"]}
-            gates.append({"name": "exactness", "state": "fail" if differ else "pass",
+            gates.append({"name": "speculative_match", "state": "fail" if differ else "pass",
                           "detail": (f"{len(exact['cases']) - len(differ)}/{len(exact['cases'])} cases equal plain greedy"
                                      + "".join(f"; {cid} differs at token {i}" for cid, i in differ.items()))})
     return gates
 
 
+def setting_of(result):
+    """The exactness setting a result was judged in (fixed.exactness_of over its requirements)."""
+    return fixed.exactness_of(result.get("requirements"))
+
+
+def _speculative_record(result):
+    """The speculative match check's record: the result's speculative_match, or the exactness record of a
+    crit-eval-v0.9.x result, which named the check so."""
+    found = result.get("speculative_match")
+    if found is None and isinstance(result.get("exactness"), dict) and "cases" in result["exactness"]:
+        found = result["exactness"]
+    return found
+
+
+def _exactness_gate(result):
+    """protocol exactness.gate: an engine that states the levels it keeps (its info's exactness: the levels asked and
+    those its plugins keep, completed as crit Core labels them) keeps the run's setting; in strict, one whose prompt
+    rows are not the bits of the same token decoded fails, the phase and level named, and so does one whose plugins
+    leave a phase they compute unstated (its info's exactness.unstated: no level is proven there), the plugins named.
+    An engine that states none is held to the setting by the checks themselves and the gate is left out; a result
+    from before the setting has none."""
+    if (result.get("requirements") or {}).get("exactness") not in fixed.EXACTNESS_SETTINGS:
+        return []
+    setting = setting_of(result)
+    stated = (result.get("engine") or {}).get("exactness")
+    if not isinstance(stated, dict) or not isinstance(stated.get("asked"), dict):
+        return []
+    from crit_plugins.exactness import PHASES, LEVELS, SETTING_LEVELS, short_of
+    kept = {}
+    for phase in PHASES:
+        levels = [level for level in (stated["asked"].get(phase), stated.get(phase)) if level in LEVELS]
+        if not levels:
+            return []
+        kept[phase] = min(levels, key=LEVELS.index)
+    short = short_of(kept, setting)
+    unstated = {plugin: phases for plugin, phases in (stated.get("unstated") or {}).items()
+                if any(SETTING_LEVELS[setting][phase] != LEVELS[0] for phase in phases or () if phase in PHASES)}
+    plugins = stated.get("plugins") or {}
+    detail = (f"the engine keeps decode rows {kept['decode']} and prompt rows {kept['prompt']}"
+              + (f" ({stated['setting']})" if stated.get("setting") else "") + f"; the run's setting is {setting}")
+    if short:
+        lower = sorted(plugin for plugin, levels in plugins.items() if isinstance(levels, dict) and any(
+            levels.get(phase) == level for phase, level in short.items()))
+        detail += (": " + ", ".join(f"its {phase} rows below {setting}'s" for phase in short)
+                   + (f" ({', '.join(lower)})" if lower else ""))
+    if unstated:
+        detail += ("; no level is stated for the rows of " + ", ".join(
+            f"{plugin} ({', '.join(phases)})" for plugin, phases in sorted(unstated.items()))
+                   + f", which {setting} asks to be proven")
+    return [{"name": "exactness", "state": "fail" if short or unstated else "pass", "detail": detail}]
+
+
 def forks_allowed(result):
-    """protocol forks: in quality mode speed, an output difference that parts at a near-tie passes the
-    repeatable, request_history and prompt_cache gates."""
-    return headroom.quality_mode(result) == "speed"
+    """protocol forks: in the exactness setting relaxed (forks.settings), an output difference that parts at a
+    near-tie passes the repeatable, request_history, prompt_cache and concurrency gates. strict holds them to the
+    same tokens, whatever the quality mode: a strict engine's output depends on nothing it served before."""
+    return setting_of(result) == "relaxed"
 
 
 def _concurrency_gate(result):
-    """protocol concurrency.gate: requests served at once decode what each decodes alone (in quality mode speed up to
-    near-ties), and every measured level qualified: no failed, missing or duplicated request, its clients in flight at
+    """protocol concurrency.gate: requests served at once decode what each decodes alone (in the exactness setting relaxed up
+    to near-ties), and every measured level qualified: no failed, missing or duplicated request, its clients in flight at
     once and its requests run together (two or more replies streaming at once). How much more a level serves is the
     speedup KPI (_concurrency_kpi), never the gate: what batching can gain depends on the engine's placement (an
     engine whose expert misses cross the host link brings them anew with every row). A level whose replies each came
@@ -246,7 +303,7 @@ def _quality_gate(result):
     if honesty.get("passed") is not None:
         detail += f"; served replies scored alike within {honesty['max_abs_logprob_diff']:.1e}"
         asked = (honesty.get("judged_by") or {}).get("exactness")
-        if asked:   # the engine states the exactness it asks of its rows: the check judged by it, not by the mode
+        if asked:   # the engine states the exactness it asks of its rows: the check judged by it, not the setting
             detail += (f" (judged at the {asked['prompt']} prompt rows and {asked['decode']} decode rows the engine "
                        f"asks: tolerance {honesty['tolerance']:g})")
     if honesty.get("passed") is False and honesty.get("max_abs_logprob_diff", 0.0) > honesty.get("tolerance", 0.0):
@@ -324,7 +381,8 @@ def _prompt_cache_gate(result):
 
 def _history_gate(result):
     """The same greedy requests on the freshly opened engine and after everything else it served. A gate in
-    every exactness mode: a deterministic engine repeats a request whatever came before."""
+    every exactness setting: a deterministic engine repeats a request whatever came before (in relaxed a difference
+    that parts at a near-tie passes, protocol forks)."""
     history = result.get("history")
     if history is None:
         return [{"name": "request_history", "state": "unmeasured", "detail": "history not run"}]
@@ -515,25 +573,25 @@ def _change(now, before):
     return "–" if not now or not before else f"{now / before - 1:+.1%}"
 
 
-def _exactness_mode(result):
-    return result["requirements"]["exactness"]
+def _speculative_mode(result):
+    return fixed.speculative_match_of(result["requirements"])
 
 
-def _exactness_note(result):
-    exact = result.get("exactness")
-    if not exact or _exactness_mode(result) == "required" or exact.get("status") == "unmeasured":
+def _speculative_note(result):
+    exact = _speculative_record(result)
+    if not exact or _speculative_mode(result) == "required" or exact.get("status") == "unmeasured":
         return None
     cases = exact["cases"]
     differ = {cid: c["first_difference"] for cid, c in cases.items() if not c["identical"]}
-    return (f"exactness reported: {len(cases) - len(differ)}/{len(cases)} cases equal plain greedy"
+    return (f"speculative match reported: {len(cases) - len(differ)}/{len(cases)} cases equal plain greedy"
             + "".join(f"; {cid} differs at token {i}" for cid, i in differ.items())
             + ("; the quality budget judges the output" if differ else ""))
 
 
-def _exactness_drop(result, baseline):
+def _speculative_drop(result, baseline):
     """Fewer cases equal plain greedy than in the baseline: a bug until a root cause is shown (AGENTS.md), never
     put down to rounding without evidence."""
-    now, before = (result.get("exactness") or {}).get("cases"), ((baseline or {}).get("exactness") or {}).get("cases")
+    now, before = (_speculative_record(result) or {}).get("cases"), (_speculative_record(baseline or {}) or {}).get("cases")
     if not now or not before:
         return None
     shared = [cid for cid in now if cid in before]
@@ -1249,10 +1307,10 @@ def build(result, protocol, baseline=None):
         missing += [f"concurrency limit: {m}" for m in lacking if f"concurrency limit: {m}" not in missing]
     notes = [f"{cid}: the model's end token appears at output token {c['first_stop_index']} (stops are disabled)"
              for cid, c in speed.get("cases", {}).items() if c.get("stop_crossed")]
-    exactness_note = _exactness_note(result)
-    if exactness_note:
-        notes.append(exactness_note)
-    drop = _exactness_drop(result, baseline)
+    speculative_note = _speculative_note(result)
+    if speculative_note:
+        notes.append(speculative_note)
+    drop = _speculative_drop(result, baseline)
     if drop:
         notes.append(drop)
     if ((result.get("context") or {}).get("points") or {}):
@@ -1412,8 +1470,8 @@ def stop_record_headroom(result, baseline=None):
 
 def changes(result, baseline):
     """Relative change of each headline KPI from a baseline result of the same prepared data, suite, protocol series
-    (protocol_series) and quality mode: a mode sets the drift budget, the forks, the honesty bound and the prefill
-    limits a result is judged by, so KPIs judged in different modes do not compare."""
+    (protocol_series), quality mode and exactness setting: a mode sets the drift budget and the prefill limits, a
+    setting the forks and the honesty bound a result is judged by, so KPIs judged in different ones do not compare."""
     if (baseline.get("model_sha256"), baseline.get("suite_sha256")) != (result.get("model_sha256"),
                                                                         result.get("suite_sha256")):
         return {"comparable": False, "reason": "different prepared data or suite"}
@@ -1428,6 +1486,9 @@ def changes(result, baseline):
     mode, baseline_mode = headroom.quality_mode(result), headroom.quality_mode(baseline)
     if baseline_mode != mode:
         return {"comparable": False, "reason": f"judged in quality mode {baseline_mode}, this result in {mode}"}
+    setting, baseline_setting = setting_of(result), setting_of(baseline)
+    if baseline_setting != setting:
+        return {"comparable": False, "reason": f"judged in exactness {baseline_setting}, this result in {setting}"}
 
     def ratio(now, before):
         return now / before - 1 if now and before else None

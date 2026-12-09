@@ -123,6 +123,11 @@ class FakeChat(BaseHTTPRequestHandler):
         self.server.requests.append(body)
         if self.path == "/v1/crit/score":
             return self.score(body)
+        if body.get("logprobs") and self.server.refuse_logprobs:   # llama-server: not with tools and stream
+            data = json.dumps({"error": {"code": 400, "message": "logprobs is not supported with tools + stream"}})
+            self.send_response(400)
+            self.end_headers()
+            return self.wfile.write(data.encode())
         if body.get("logprobs") and not (body.get("stream") and self.server.stream_logprobs):
             return self.reply(body)
         if body.get("tools"):
@@ -234,6 +239,7 @@ class ChatServerTests(unittest.TestCase):
         self.server.requests, self.server.headers, self.server.models = [], [], ["fake"]
         self.server.usage, self.server.streams_usage, self.server.logprobs = {}, True, {}
         self.server.stream_logprobs = False   # answer log-probability requests unstreamed unless a test streams them
+        self.server.refuse_logprobs = False   # True: answer every request for log-probabilities with a 400
         self.server.one_piece, self.server.stream_error, self.server.telemetry = False, None, None
         self.server.real_usage = False   # True: every reply counts the prompt the server rendered
         self.server.scores, self.server.score_offset, self.server.scored = True, 0.0, []
@@ -371,15 +377,15 @@ class ChatServerTests(unittest.TestCase):
         # Without quality a server's own template is measured as it renders.
         self.assertEqual(self.run_eval(("history",))["history"]["passed"], True)
 
-    def test_a_served_engines_facts_give_exactness_and_its_pass_floor(self):
+    def test_a_served_engines_facts_give_its_speculative_match_and_its_pass_floor(self):
         self.server.card = {"capabilities": ["chat-plain-v1"],
                             "engine_facts": {"speculative": True, "plain": True, "draft_width": 3, "bytes_per_pass": 2e9}}
         self.server.telemetry = {"tokens_per_round": 3.0, "accepted": [2, 2, 2, 2]}
-        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "exactness"),
+        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "speculative_match"),
                             warmups=0, repetitions=1, log=lambda line: None, context_tokens=4096, url=self.url,
-                            exactness="required", bandwidth_gbs=1000.0)
+                            speculative_match="required", bandwidth_gbs=1000.0)
         self.assertEqual((result["engine"]["speculative"], result["engine"]["draft_width"]), (True, 3))
-        exact = result["exactness"]
+        exact = result["speculative_match"]
         self.assertEqual((exact["engine"], exact["identical"]), ("shared", True))
         plain = [r for r in self.server.requests if r.get("crit")]
         self.assertTrue(plain and all(r["crit"] == {"decode": "plain"} for r in plain))
@@ -388,7 +394,7 @@ class ChatServerTests(unittest.TestCase):
         room = result["headroom"]
         self.assertEqual((room["bytes_per_pass_source"], room["pass_floor_ms"]), ("engine", 2.0))
         gates = {g["name"]: g["state"] for g in result["status"]["gates"]}
-        self.assertEqual(gates["exactness"], "pass")
+        self.assertEqual(gates["speculative_match"], "pass")
 
     def test_greedy_requests_send_the_neutral_penalties_the_server_applies(self):
         self.server.card = {"supported_sampling_parameters": ["presence_penalty", "seed", "temperature"]}
@@ -402,40 +408,40 @@ class ChatServerTests(unittest.TestCase):
     def test_a_server_that_drafts_without_engine_facts_counts_as_speculative(self):
         self.server.telemetry = {"tokens_per_round": 3.0}   # more than one token per target pass, and no facts
         logged = []
-        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "exactness"),
+        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "speculative_match"),
                             warmups=0, repetitions=1, log=logged.append, context_tokens=4096, url=self.url,
-                            exactness="required")
+                            speculative_match="required")
         self.assertEqual((result["engine"]["speculative"], result["engine"]["speculative_source"]), (True, "telemetry"))
-        self.assertEqual(result["exactness"]["status"], "unmeasured")
+        self.assertEqual(result["speculative_match"]["status"], "unmeasured")
         self.assertIn("engine: speculative (its telemetry reports more than one token per target pass)", logged)
         gates = {g["name"]: g["state"] for g in result["status"]["gates"]}
-        self.assertEqual(gates["exactness"], "unmeasured")
+        self.assertEqual(gates["speculative_match"], "unmeasured")
         self.server.telemetry = {"tokens_per_round": 1.0}   # one token per pass: a plain engine
-        plain = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "exactness"),
+        plain = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "speculative_match"),
                            warmups=0, repetitions=1, log=lambda line: None, context_tokens=4096, url=self.url)
         self.assertFalse(plain["engine"]["speculative"])
-        self.assertNotIn("exactness", plain)
+        self.assertNotIn("speculative_match", plain)
         # What crit serve reports for a plain engine: its n output tokens over n - 1 rounds (the first token comes
         # from the prefill), n / (n - 1) tokens per round, above 1 without any draft.
         self.server.telemetry = {"tokens_per_round": 12 / 11}
-        served = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "exactness"),
+        served = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "speculative_match"),
                             warmups=0, repetitions=1, log=lambda line: None, context_tokens=4096, url=self.url,
-                            exactness="required")
+                            speculative_match="required")
         sample = served["speed"]["cases"]["chat"]["samples"][0]
         self.assertEqual((sample["output_tokens"], sample["rounds"]), (12, 11))
         self.assertFalse(served["engine"]["speculative"])
-        self.assertNotIn("exactness", served)
-        self.assertNotIn("exactness", {g["name"] for g in served["status"]["gates"]})
+        self.assertNotIn("speculative_match", served)
+        self.assertNotIn("speculative_match", {g["name"] for g in served["status"]["gates"]})
 
-    def test_a_served_speculative_engine_without_plain_decoding_has_its_exactness_unmeasured(self):
+    def test_a_served_speculative_engine_without_plain_decoding_has_its_speculative_match_unmeasured(self):
         self.server.card = {"engine_facts": {"speculative": True, "plain": True}}   # the package declares no plain
-        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "exactness"),
+        result = run_full(None, "unused-model", self.data, self.data / "result.json", parts=("speed", "speculative_match"),
                             warmups=0, repetitions=1, log=lambda line: None, context_tokens=4096, url=self.url,
-                            exactness="required")
-        self.assertEqual(result["exactness"]["status"], "unmeasured")
+                            speculative_match="required")
+        self.assertEqual(result["speculative_match"]["status"], "unmeasured")
         self.assertFalse([r for r in self.server.requests if r.get("crit")])
-        gate = next(g for g in result["status"]["gates"] if g["name"] == "exactness")
-        self.assertEqual(gate, {"name": "exactness", "state": "unmeasured",
+        gate = next(g for g in result["status"]["gates"] if g["name"] == "speculative_match")
+        self.assertEqual(gate, {"name": "speculative_match", "state": "unmeasured",
                                 "detail": "the served package declares no plain decoding (chat-plain-v1)"})
 
     def test_a_reply_streamed_in_one_piece_has_no_decode_speed(self):
@@ -508,6 +514,13 @@ class ChatServerTests(unittest.TestCase):
         self.server.stream_error = "Conversation exceeds the limit"
         with self.assertRaisesRegex(RuntimeError, "streamed an error: Conversation exceeds the limit"):
             engine.generate(prompt, 4, lambda tokens: None)
+
+    def test_a_request_for_log_probabilities_the_server_refuses_raises_what_callers_can_go_without(self):
+        engine, _ = self.engine()
+        prompt = json.loads((self.data / "prepared.json").read_text())["speed"][0]["prompt_ids"]
+        self.server.refuse_logprobs = True
+        with self.assertRaisesRegex(RuntimeError, "refused log-probabilities: .*logprobs is not supported"):
+            engine.generate_sampled(prompt, 4, lambda tokens: None, {"temperature": 1.0, "seed": 1}, logprobs=4)
 
     def test_a_prompt_the_data_does_not_send_fails_the_request(self):
         engine, _ = self.engine()
@@ -753,18 +766,19 @@ class ChatServerTests(unittest.TestCase):
                 self.assertEqual((gates["repeatable"], gates["request_history"]), ("pass", "pass"))
 
     def test_a_score_call_off_the_served_replies_fails_the_honesty_check(self):
-        # preserve asks for the same values on both paths (1e-3 nats); speed, the default, bounds them
-        # (quality.honesty.modes: 2 nats per token, 0.1 on a reply's mean), which 0.02 stays within.
+        # strict, the default, asks for the same values on both paths (1e-3 nats); relaxed bounds them
+        # (quality.honesty.settings: 2 nats per token, 0.1 on a reply's mean), which 0.02 stays within. The quality
+        # mode does not decide it.
         self.store()
         self.server.score_offset = -0.02
-        result = self.run_eval(("quality",), quality_mode="preserve")
+        result = self.run_eval(("quality",))
         honesty = result["quality"]["honesty"]
         self.assertFalse(honesty["passed"])
         self.assertAlmostEqual(honesty["max_abs_logprob_diff"], 0.02)
         gate = next(g for g in result["status"]["gates"] if g["name"] == "quality")
         self.assertEqual(gate["state"], "fail")
-        bounded = self.run_eval(("quality",))
-        self.assertEqual(bounded["requirements"]["quality_mode"], "speed")
+        bounded = self.run_eval(("quality",), exactness="relaxed", quality_mode="preserve")
+        self.assertEqual(bounded["requirements"]["exactness"], "relaxed")
         self.assertTrue(bounded["quality"]["honesty"]["passed"])
 
     def test_a_quality_reply_must_name_every_token_by_its_bytes_with_its_alternatives(self):

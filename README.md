@@ -88,7 +88,7 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | KPI or record | In the result | What it records |
 | --- | --- | --- |
 | **decode_sampled** | `status.kpis.decode_sampled` | Decode tokens per second at the model's own sampling, the decode speed, and tokens per round for speculative engines; one seed per case (`--adaptive-sampled` repeats a case at further seeds, up to 9, until its standard error is within 3%), and each case's error is reported when it has more than one. Without a sampled suite (an engine that cannot sample, a run that skipped it) it is null and decode is unmeasured |
-| decode_greedy | `status.kpis.decode_greedy` | Greedy decode over the same six workloads (chat, code, math, tool calls, a long document, a 14K-token agent session), the text exactness and the repeat checks compare; labelled `comparison_only`: a greedy decode is never a speed and sets no goal |
+| decode_greedy | `status.kpis.decode_greedy` | Greedy decode over the same six workloads (chat, code, math, tool calls, a long document, a 14K-token agent session), the speculative match and the repeat checks compare; labelled `comparison_only`: a greedy decode is never a speed and sets no goal |
 | **prefill** | `status.kpis.prefill` | Prompt tokens per second on the two long prompts |
 | **ttft** | `status.kpis.ttft` | Milliseconds to the first token over every workload |
 | **long-context decode and ttft** | `status.kpis.context` | The same scores along a curve of prompts up to the required context (200,000 tokens by default; the required context itself on a certified run) |
@@ -104,9 +104,10 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | tool calls | `status.kpis.tool_calls` | Tool calls in the agent cases' output up to the first end token, in the chat template's format: valid, invalid, and truncated by the output limit (reported, not judged) |
 | quality noise and attribution | `quality.sets.*.budget_spread`, `quality.attribution` | Each set's share of the drift budget with its spread over its positions; with `--attribute-drift`, each matrix group's share of the budget |
 | free device memory | `context.device_memory` | Device memory left free with the engine built for the required context, beside the capacity gate |
-| gates | `status.gates` | Repeatable output, request history, prompt cache, retrieval, exactness, sampling and quality, each passed or not, with every KPI against its limit (`status.kpis`) |
+| gates | `status.gates` | Repeatable output, request history, prompt cache, retrieval, exactness (the run's setting, strict or relaxed), speculative match, sampling and quality, each passed or not, with every KPI against its limit (`status.kpis`) |
 | retrieval | `context.retrieval` | Facts at the start, middle and end of long prompts, found or not |
-| exactness | `exactness` | Whether speculative output equals plain greedy, case by case |
+| exactness | `requirements.exactness` | The exactness setting the run judged in: `strict` (the default) or `relaxed` ([measurements](docs/MEASUREMENTS.md#exactness-setting)) |
+| speculative_match | `speculative_match` | Whether speculative output equals plain greedy, case by case |
 | sampling | `sampling_check` | Whether sampled tokens follow the model's distribution |
 | request history | `history` | Whether the same greedy requests give the same tokens after a long request history |
 | prompt cache | `followup`, `headroom.followup` | Follow-up turns answered from a prompt cache: the same answer, their prefill and ttft, and the ttft against its floor with a prompt cache, one read of the weights where a turn adds a few tokens (the goal `followup_ttft`) |

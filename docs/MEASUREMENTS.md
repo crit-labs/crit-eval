@@ -13,7 +13,7 @@ prepared, and each long-context curve point and retrieval point. A part that ask
 it changes, and only fields its entry in `requests.overrides` declares: the sampled suite and the held-out prompts
 sample at a seed, the held-out prompts and curve points are cut to their drawn length, the curve's first point asks
 for log-probabilities, retrieval adds the reasoning budget, the follow-up turns may be served from a prompt cache,
-the exactness check decodes plain, a pinned continuation is replayed; the request records them (`overrides`), and
+the speculative match check decodes plain, a pinned continuation is replayed; the request records them (`overrides`), and
 any other is refused. Two replies are compared only when their requests are the same, one case's definition with
 the same overrides: a speed case records the request its reply answers (`request_sha256`), and the concurrency part
 compares a batched reply with it only when the level asked the same (from v0.9.0, when every pool prompt is asked at
@@ -22,7 +22,7 @@ its case's own length).
 ## Speed
 
 Decode speed is sampled decode: the [sampled suite](#sampled-speed)'s score at the model's own sampling is the
-decode KPI. The greedy suite below measures the same cases at temperature 0 for what compares texts (exactness
+decode KPI. The greedy suite below measures the same cases at temperature 0 for what compares texts (speculative match
 against plain greedy, repeated requests, the pinned decode text); its decode score is reported as `decode_greedy`,
 labelled comparison-only, and is never shown as the speed. A result without a measured sampled suite has no decode
 score: status says decode is unmeasured and why.
@@ -185,7 +185,7 @@ baseline change within two standard errors of the difference as within the noise
 from v7 on (`status.kpis.decode`, with `suite` "sampled"): its headroom and ceiling, the decode goal
 and the stop record's decode follow it, and baselines compare it at the same sampling. The greedy
 suite's decode score stays next to it (`status.kpis.decode_greedy`), labelled comparison-only, and prefill, time to
-first token and exactness stay on the greedy suite. A result with no measured sampled decode (v6, or an engine that
+first token and the speculative match stay on the greedy suite. A result with no measured sampled decode (v6, or an engine that
 cannot sample) has no decode score from v0.8.0 on: decode is unmeasured, never the greedy score.
 
 Every greedy request names the penalties too, at their neutral values (presence and frequency 0,
@@ -203,8 +203,8 @@ one that cannot apply a field the settings set, or cannot sample, has no sampled
 
 ## Sampling check
 
-A speculative engine must keep the distribution it samples from. Under greedy decoding the exactness
-check compares tokens; under sampling there is no single right token, so crit-eval checks the
+A speculative engine must keep the distribution it samples from. Under greedy decoding the speculative
+match check compares tokens; under sampling there is no single right token, so crit-eval checks the
 distribution. From crit-eval-v7.2 each speed case's sampled-suite warmup (seed 0), whose timing is
 unused, returns each emitted token's log-probability and its top 20 alternatives, and crit-eval judges
 that reply (`sampling_check.replies` "warmup"); a run without warmups, or an engine that cannot
@@ -240,7 +240,7 @@ repeat exactly) as the data directory's `continuations.json`, identified by the 
 token ids; a data directory keeps one. When it exists and the adapter declares `replay`, `run`
 measures every speed KPI by replaying that text through the engine's speculative loop, so every
 engine decodes the same tokens. Two free generations per case still feed the repeatability gate
-and exactness. `speed.decode_text` records which text was decoded.
+and the speculative match. `speed.decode_text` records which text was decoded.
 
 ## Limits
 
@@ -494,9 +494,10 @@ budget eight times preserve's (protocol `quality.mode_thresholds`: PPL ratio ≤
 ≤ 4.0). It is a floor that keeps out a broken engine (skipped layers, dropped experts, a collapsed
 path), not a ration on precision: lower-precision arithmetic that fits it (4-bit or 8-bit activations
 on quantized matrices, as serving stacks run W4A4 and W8A8 checkpoints, a lower-precision KV cache,
-head or dense weights) needs no separate evidence. Output differences that part at near-ties pass
-([forks](#forks-in-quality-mode-speed)), and the honesty check bounds the served and scored
-paths. `preserve` keeps the engine's output close to the checkpoint's (PPL ratio ≤ 1.05, mean KLD ≤
+head or dense weights) needs no separate evidence. Exactness is not the mode's: whether output
+differences that part at near-ties pass ([forks](#forks-in-the-relaxed-setting)) and whether the honesty
+check bounds the served and scored paths is the [exactness setting](#exactness-setting), in either mode
+(through crit-eval-v0.9.x both came with `speed`). `preserve` keeps the engine's output close to the checkpoint's (PPL ratio ≤ 1.05, mean KLD ≤
 0.05, p99 KLD ≤ 0.5), so every precision change is drift to measure against that budget. Everything
 else is judged the same in both. A result that states no quality mode, or another, is refused.
 
@@ -591,7 +592,7 @@ scored three texts per length; they share their document, so the others scored t
 
 **Fail fast.** Sets are scored in that order and judged as each completes. When a set's prompt or served
 path drifts a mean KLD over ten times the budget's (`quality.fail_fast`), the remaining sets are not
-scored, and the run skips the long-context curve, exactness and the repeated follow-up and history
+scored, and the run skips the long-context curve, the speculative match and the repeated follow-up and history
 requests (`stopped_early` in the result): nothing after it can make such a run pass, and an author with
 a broken engine learns so in a third of the time.
 
@@ -606,21 +607,23 @@ long-context curve's first point (32,768 tokens): its request asks for the log-p
 its reply is scored once as the continuation of its prompt (the reply `curve@32768`), one long
 prefill where a reply of its own cost two; a server that cannot stream log-probabilities keeps its
 curve point and the check records why there is no long reply. `quality.honesty` records the largest
-difference; a failure fails the quality gate. In `speed` the two paths may round apart, as
-the [forks](#forks-in-quality-mode-speed) allow (`quality.honesty.modes`), so the check bounds
+difference; a failure fails the quality gate. In the exactness setting `relaxed` the two paths may round
+apart, as the [forks](#forks-in-the-relaxed-setting) allow (`quality.honesty.settings`), so the check bounds
 the difference instead of asking for the same values. Each log-probability must be within 2 nats,
 and each reply's mean difference of its tokens' log-probabilities within 0.1 nats. A token in only
 one list must be within 2 nats of that list's edge. The served path then stays that close to the
 path quality judged.
 
-An engine that states the exactness it asks of its rows is judged by that instead of by the mode
+An engine that states the exactness it asks of its rows is judged by that instead of by the run's setting
 (`quality.honesty.levels`). An engine built from crit's plugins states it in its facts (`exactness.asked`,
 from its configuration: a level for the decode rows and one for the prompt rows, of `repeatable`,
 `row-exact`, `exact` and `declared`). Prompt rows asked `exact` or `declared`, beside decode rows asked
 `row-exact` or higher, are the bits of the same token decoded, so the two paths must agree within the
-1e-3 nats in either mode; at any lower level they may round apart and the bound above judges them, in
-either mode. `quality.honesty.judged_by` records which decided, the engine's levels or the quality mode,
-and the quality gate's detail names the levels. The drift budget stays the mode's.
+1e-3 nats in either setting; at any lower level they may round apart and the bound above judges them, in
+either setting. An engine that states none is judged by the run's setting: `strict` at the 1e-3 nats,
+`relaxed` within the bound. `quality.honesty.judged_by` records which decided, the engine's levels or the
+setting, and the quality gate's detail names the levels. The quality mode decides neither; the drift
+budget stays the mode's.
 
 `quality.timing` shows where the phase's time goes: for the fixed texts' score requests, the honesty
 replies and the honesty rescores, the requests' seconds, the engine's own prefill and decode
@@ -742,20 +745,49 @@ the Hugging Face dataset [crit-labs/crit-eval-references](https://huggingface.co
 on the machine when the source has none for the checkpoint or cannot be reached. A package is per file: two
 quantizations of a model, or the same format from two publishers, are different checkpoints.
 
-## Exactness
+## Exactness setting
 
-Exactness covers the greedy speed suite; under sampling the [sampling check](#sampling-check) judges the
+A run judges in one exactness setting, `crit eval run --exactness strict|relaxed` (`strict` by default),
+recorded in `requirements.exactness` (protocol `exactness`). It is crit Core's setting of the same name, and it
+is independent of the [quality mode](#quality): the mode says how far the output may drift from the
+checkpoint, the setting what the engine's rows promise. Precision is part of exactness: a prompt row computed
+with other operands than the decode row of the same token (FP8 prompt projections, a chunked prompt
+recurrence) is not exact, however small its drift.
+
+| Setting | What it promises | What Eval asks | What it costs |
+|---|---|---|---|
+| `strict` | Prompt rows keep the bits of the same token decoded (`exact`), decode rows do not depend on what else the batch holds (`row-exact`) | The honesty check holds the served and scored paths to 1e-3 nats; every output difference fails `repeatable`, `request_history`, `prompt_cache` and `concurrency` | The speed of a prompt path that reorders or narrows the arithmetic: chunked delta rule in prefill, FP8 prompt projections, decode without its per-row activation pass |
+| `relaxed` | The rows are `repeatable`: the same request gives the same output, but a prompt row may round apart from its decode row and a decode row with its batch | The honesty check bounds the paths (2 nats a token, 0.1 a reply's mean); a difference that parts at a near-tie passes those four gates ([forks](#forks-in-the-relaxed-setting)) | A fork where one token clearly wins still fails, as does every real fault, in either setting |
+
+An engine whose facts state the levels its rows keep (an engine built from crit's plugins states them,
+`exactness`) gets the **exactness** gate: it fails when a phase keeps less than the setting asks, naming the
+phase, the level and the plugins that keep it, or when a plugin that computes the rows' numbers states no
+level for a phase above `relaxed`'s floor (its facts' `exactness.unstated`: crit Core labels such an engine
+`relaxed`, since no level is proven for those rows), naming the plugin, and passes otherwise. An engine that states no levels gets no
+such gate: the honesty check and the fork rules hold it to the setting. `compare` and `--baseline` compare
+results of one setting only. A result from before crit-eval-v0.10.0 states no setting: it reads as `relaxed`
+when it was judged in quality mode `speed` and `strict` in `preserve`, the rules it was judged by.
+
+## Speculative match
+
+The speculative match covers the greedy speed suite; under sampling the [sampling check](#sampling-check) judges the
 distribution instead. For a speculative engine, crit-eval compares each measured speed case's greedy output with the
 same
 engine's non-speculative output and reports whether they are identical, the first differing
 token and the agreeing prefix. An engine declaring `plain` decodes the non-speculative output
 itself before it closes; otherwise crit-eval opens a second engine with `speculative` false
-(`exactness.engine` is `shared` or `separate`). A served engine is speculative when crit serve's
+(`speculative_match.engine` is `shared` or `separate`). A served engine is speculative when crit serve's
 `engine_facts` say so, or when its telemetry reports more than one token per target pass, and decodes
-plainly when its package declares `chat-plain-v1`; without it exactness is unmeasured, since a second
-engine from the same server would be the same speculative one. By default (`--exactness reported`) this is
-information, since verify and decode may sum in different orders and the drift budget judges the
-output; `--exactness required` makes any difference fail. The drift budget compares distributions,
+plainly when its package declares `chat-plain-v1`; without it the match is unmeasured, since a second
+engine from the same server would be the same speculative one. In the `strict` [exactness
+setting](#exactness-setting) any difference fails (the `speculative_match` gate), whatever the run chose: a strict
+engine's verify rows have the bits of the same tokens decoded, so its speculative greedy output is its plain greedy
+output token for token. In `relaxed` the run chooses: by default (`--speculative-match reported`) this is
+information, since verify and decode may sum in different orders and the drift budget judges the output;
+`--speculative-match required` makes any difference fail. `requirements.speculative_match` records the mode the
+run judged in (protocol `speculative_match.settings`). Through
+crit-eval-v0.9.x the part, its flag, its gate and its result key were named `exactness`, now the setting's
+name; a result of then is read the same way. The drift budget compares distributions,
 so it does not judge a lossy acceptance rule (accepting drafts that are not the target's argmax);
 top-1 agreement shows one, and such an engine records the rule in its configuration and needs
 criteria that allow it.
@@ -772,7 +804,7 @@ generates the speed cases with the shortest and the longest prompt (`agent-long`
 and again after everything else that engine served: speed, held-out prompts, quality, the
 long-context curve up to the requirement and retrieval. The tokens must be identical. A
 deterministic engine's greedy output does not depend on earlier requests, so this gate holds in
-every exactness mode and constrains no speed; `repeatable` cannot see state that changed before
+every exactness setting and quality mode and constrains no speed; `repeatable` cannot see state that changed before
 the first measured repetition. `history.served_between` lists what ran in between.
 
 ## Follow-up turns and the prompt cache
@@ -814,9 +846,10 @@ priority rule and stop record leave it out (`status.stop_record_headroom` holds 
 `status` prices it for a result measured before the turns recorded their new tokens too, from the growth of
 their prompts.
 
-## Forks in quality mode speed
+<a id="forks-in-quality-mode-speed"></a>
+## Forks in the relaxed setting
 
-In `speed`, an engine may compute the same token with arithmetic that depends on what it
+In the exactness setting `relaxed` (through crit-eval-v0.9.x quality mode `speed`), an engine may compute the same token with arithmetic that depends on what it
 served before. An expert may run on the CPU in one request and on the device in the next, a cache
 may be in another state, or a prompt may come from a prompt cache. Each tier rounds the 4-bit
 format its own way. Rounding can only flip a near-tie, so the `repeatable`, `request_history`,
@@ -830,7 +863,8 @@ the engine's scoring path (chat-score-v1, `forks.top_k` 16 alternatives). The fo
 outside the alternatives, a reply that ends where the other goes on, and an engine that cannot
 score. That is how a stale cache entry or a race that reads another request's rows shows up.
 Each case, history row and turn records its `fork` (or a case its `forks`): the position, both
-tokens, their log-probabilities and the gap. `preserve` judges every difference as before.
+tokens, their log-probabilities and the gap. `strict` judges every difference as before, in either
+quality mode.
 
 ## Profiles
 
@@ -852,7 +886,7 @@ run.
 
 `timing.parts` records the wall seconds of every part in the order it ran (`lower_context`, `load`,
 `history`, `followup`, `speed`, `sampled_speed`, `sampling_check`, `heldout`, `quality`, `context`,
-`retrieval`, `exactness`, `followup_again`, `history_again`, `forks`, `concurrency`), and `timing.total_seconds` the
+`retrieval`, `speculative_match`, `followup_again`, `history_again`, `forks`, `concurrency`), and `timing.total_seconds` the
 run from its start to the result; the log's last lines print both. A part that did not run has no entry. A staged
 run runs `heldout` right after its stage 1 `speed`, then each later stage's parts.
 
@@ -962,7 +996,7 @@ fails, as in the speed part). The levels are N = 1, 2, 4, 8, 16, 32 and 64, up t
 | `peak_concurrency` | The requests in flight at once at the peak, as the clients see them |
 | `streaming_peak`, `ran_together` | The replies streaming at once at the peak (their first and last tokens' intervals overlapping), and whether that is two or more (null: each reply in one chunk, or one client) |
 | `ttft_ms_p50`, `ttft_ms_p95`, `decode_tps_p50` | Per request: time to its first reply text, and its tokens after the first over the time from first to last |
-| `consistency` | Each reply to a speed-case prompt against that case's serial greedy reply to the same request: the speed part's, which records its request (`request_sha256`), else the request run alone first (`serial_source`); the share that match and each differing reply's first different token (with its `fork` in quality mode `speed`, [judged](#forks-in-quality-mode-speed) on the engine). A batch-invariant engine matches every one ([batched steps](https://github.com/crit-labs/crit/blob/main/inference/core/src/batch/README.md#batch-invariance)) |
+| `consistency` | Each reply to a speed-case prompt against that case's serial greedy reply to the same request: the speed part's, which records its request (`request_sha256`), else the request run alone first (`serial_source`); the share that match and each differing reply's first different token (with its `fork` in the exactness setting `relaxed`, [judged](#forks-in-the-relaxed-setting) on the engine). A batch-invariant engine matches every one ([batched steps](https://github.com/crit-labs/crit/blob/main/inference/core/src/batch/README.md#batch-invariance)) |
 | `ceiling`, `fraction_of_ceiling` | The aggregate against the batched ceiling below |
 | `speedup`, `expected_speedup`, `fraction_of_expected`, `expected_missing` | The aggregate over one client's, the cost model's at the run's single-stream hit rate, the share of it reached, and why there is none |
 
@@ -983,7 +1017,7 @@ unmeasured and the ceiling holds the capacity bound alone, every other routed ex
 optimistic ceiling, which `status` says. The bound leaves speculation out, as the fixed decode denominator does.
 
 The **concurrency gate** fails when a measured level did not qualify, when a level of 2 or more clients did not run
-together, or when a batched reply differs from its serial one (in `speed`, at a fork that is not a near-tie).
+together, or when a batched reply differs from its serial one (in the exactness setting `relaxed`, at a fork that is not a near-tie).
 A level **ran together** when two or more of its replies were streaming at once (`streaming_peak`, `ran_together`):
 its clients see every request they sent in flight whether the server queues it or not, so only overlapping replies
 show it, and a server that runs its requests one after another streams one reply at a time. Two, not the level's

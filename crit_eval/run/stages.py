@@ -29,10 +29,10 @@ def shortest_case(prepared, info):
     return [min(held, key=lambda c: len(c["prompt_ids"]))] if held else []
 
 
-def exactness_cases(prepared, info, rule):
-    """The rule exactness_cases held speed cases with the shortest prompts, in the prepared order."""
+def speculative_match_cases(prepared, info, rule):
+    """The rule speculative_match_cases held speed cases with the shortest prompts, in the prepared order."""
     held = held_cases(prepared, info)
-    keep = sorted(held, key=lambda c: len(c["prompt_ids"]))[:int(rule["exactness_cases"])]
+    keep = sorted(held, key=lambda c: len(c["prompt_ids"]))[:int(rule["speculative_match_cases"])]
     return [c for c in held if any(c is k for k in keep)]
 
 
@@ -81,11 +81,11 @@ def staged_settings(settings, rule, certify):
             "requirement": bool(certify)}
 
 
-def stage_requests(prepared, protocol, required, info, settings, sampled=True, exactness=True, heldout=True,
+def stage_requests(prepared, protocol, required, info, settings, sampled=True, speculative_match=True, heldout=True,
                    lower=True, certify=False):
     """{stage: {timing part: [(prompt tokens, output tokens, scored rows, one token per pass)]}}: the requests each
     stage adds over the one before it, and under "certify" the request at the requirement. settings: the staged
-    context settings (staged_settings). sampled, exactness, heldout and lower: whether those parts run on this engine
+    context settings (staged_settings). sampled, speculative_match, heldout and lower: whether those parts run on this engine
     (an engine without sampling has no sampled suite, a served one no lower context, a run leaving out the heldout
     part no held-out prompts). The held-out prompts are stage 1's, so every candidate's first Eval measures them; the
     lower context's requests are a certified run's (under "certify"), after stage 3."""
@@ -130,9 +130,9 @@ def stage_requests(prepared, protocol, required, info, settings, sampled=True, e
             out["certify"]["context"] = [(required - n, n, 0, False)]
     if sampled and prepared.get("sampling") is not None:
         out[1]["sampled_speed"] = each * (int(rule["sampled_repetitions"]) + 1)
-    if exactness and info.get("speculative"):
-        out[3]["exactness"] = [(len(c["prompt_ids"]), c["output_tokens"], 0, True)
-                               for c in exactness_cases(prepared, info, rule)]
+    if speculative_match and info.get("speculative"):
+        out[3]["speculative_match"] = [(len(c["prompt_ids"]), c["output_tokens"], 0, True)
+                               for c in speculative_match_cases(prepared, info, rule)]
     if lower and certify:
         out["certify"]["lower_context"] = list(each)
     return {stage: {part: rows for part, rows in parts.items() if rows} for stage, parts in out.items()}

@@ -110,5 +110,5 @@ def native_identity(info):
 
 def plain_on_engine(engine, info):
     """Whether the speculative engine itself decodes plain one-token greedy (info "plain", generate_plain),
-    so exactness needs no second engine."""
+    so the speculative match check needs no second engine."""
     return bool(info.get("speculative") and info.get("plain") and callable(getattr(engine, "generate_plain", None)))

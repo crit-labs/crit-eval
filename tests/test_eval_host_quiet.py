@@ -60,7 +60,6 @@ def result(cases, info=ON_HOST, protocol=PROTOCOL["protocol"]):
 class HostQuietTests(unittest.TestCase):
     def test_the_rule_and_its_protocol(self):
         self.assertEqual((RULE["max_other_cores"], RULE["wait_seconds"], RULE["since"]), (1.0, 60, "crit-eval-v0.9.1"))
-        self.assertEqual(PROTOCOL["protocol"], "crit-eval-v0.9.1")
 
     def test_a_contended_case_waits_for_a_quiet_host_and_is_measured_once_more(self):
         case, sent, lines, waits = measure(ON_HOST, (4.5, 0.3))

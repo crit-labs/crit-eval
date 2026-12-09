@@ -981,7 +981,7 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
     if efficiency is None:
         lacking = [name for name, value in (("bytes_per_pass from the adapter", info.get("bytes_per_pass")),
                                             ("device bandwidth (--device)", bandwidth_gbs),
-                                            ("an ordinary step (exactness run or plain decoding)", step_ms)) if not value]
+                                            ("an ordinary step (speculative match run or plain decoding)", step_ms)) if not value]
         warnings.append("pass efficiency unmeasured: missing " + ", ".join(lacking))
         missing += lacking
     else:

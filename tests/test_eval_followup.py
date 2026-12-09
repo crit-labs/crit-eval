@@ -34,7 +34,8 @@ def measured_turns(cached=(0, 0, 0), new=(100, 20, 20)):
 def priced(followup, mode="speed"):
     """A result holding the follow-up turns with what prices them: the model's arithmetic, the engine's KV bytes per
     token and a headroom with the device's rates and bandwidth."""
-    return {**MEASURED, "requirements": {"exactness": "reported", "quality_mode": mode},
+    return {**MEASURED, "requirements": {"exactness": "relaxed" if mode == "speed" else "strict", "speculative_match": "reported",
+                                         "quality_mode": mode},
             "engine": {"speculative": False, "kv_bytes_per_token": KV}, "ceiling": CEILING, "followup": followup,
             "speed": speed_part({"a": {"decode_tps": 100.0, "prompt_tokens": 100}}, decode_score=100.0, complete=True),
             "sampled_speed": speed_part({"a": {"decode_tps": 90.0, "prompt_tokens": 100}}, status="measured",
@@ -69,7 +70,7 @@ class FollowupTests(unittest.TestCase):
         if first["status"] == "measured":
             first["again"] = history.compare_followup(
                 first, history.run_followup(engine, info, prepared, self.protocol, lambda m: None))
-        gate = next(g for g in status._gates({"requirements": {"exactness": "reported", "quality_mode": "preserve"}, "context": {"tokens": None,
+        gate = next(g for g in status._gates({"requirements": {"exactness": "strict", "speculative_match": "reported", "quality_mode": "preserve"}, "context": {"tokens": None,
                     "reason": "-", "missing": []}, "followup": first, "engine": declared or {}}) if g["name"] == "prompt_cache")
         return first, gate
 

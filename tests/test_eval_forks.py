@@ -1,4 +1,5 @@
-"""protocol forks: output differences judged as near-ties in quality mode speed."""
+"""protocol forks: output differences judged as near-ties in the exactness setting relaxed (through crit-eval-v0.9.x
+quality mode speed, which a result from then still reads as)."""
 import json
 from pathlib import Path
 import unittest

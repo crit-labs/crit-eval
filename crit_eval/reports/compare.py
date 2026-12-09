@@ -4,7 +4,7 @@ from pathlib import Path
 from .. import load_json, protocol_series
 from ..limits import headroom
 from ..run.host import summary
-from .status import decode_text_identity
+from .status import _speculative_record, decode_text_identity, setting_of
 
 
 def _fmt(value, spec):
@@ -36,10 +36,16 @@ def compare(paths):
                     "comparable.")
     modes = [headroom.quality_mode(r) for r in results]
     if len(set(modes)) > 1:
-        # Results compare within one quality mode: the budgets, the gates' forks and the prefill limits differ.
+        # Results compare within one quality mode: the budgets and the prefill limits differ.
         rows.append(("Quality mode", modes))
-        warn.append("Results were judged in different quality modes; their quality, the gates that judge forks and "
-                    "their prefill limits are not comparable.")
+        warn.append("Results were judged in different quality modes; their quality and their prefill limits are not "
+                    "comparable.")
+    settings = [setting_of(r) for r in results]
+    if len(set(settings)) > 1:
+        # And within one exactness setting: the gates' forks and the honesty bound differ.
+        rows.append(("Exactness", settings))
+        warn.append("Results were judged in different exactness settings; the gates that judge forks and the honesty "
+                    "check are not comparable.")
     texts = [decode_text_identity(r) for r in results]
     rows.append(("Decode text", ["–" if t is None else ("pinned " + t[:12]) if t != "generated" else "own output"
                                  for t in texts]))
@@ -172,10 +178,10 @@ def compare(paths):
                          f"KLD {q['kld_mean']:.1e} (p99 {q['kld_p99']:.1e}), "
                          f"top-1 {q['top1_agreement']:.3f} {'✓' if q['passed'] else '✗'}")
         rows.append((f"Quality: {name}", cells))
-    if any("exactness" in r for r in results):
+    if any(_speculative_record(r) for r in results):
         cells = []
         for r in results:
-            e = r.get("exactness")
+            e = _speculative_record(r)
             if e is None:
                 cells.append("–")
             else:

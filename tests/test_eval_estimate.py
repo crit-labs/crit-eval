@@ -45,7 +45,7 @@ def observed(lengths=(100, 1000, 4000), m=32):
             "decodes": [(n + m, P + Q * (n + m)) for n in lengths]}
 
 
-def run(observations=None, parts=("speed", "quality", "exactness", "context", "heldout", "history", "followup"),
+def run(observations=None, parts=("speed", "quality", "speculative_match", "context", "heldout", "history", "followup"),
         prepared=PREPARED, info=INFO, required=8192, **options):
     return estimate(prepared, PROTOCOL, parts, required, observed() if observations is None else observations,
                     info=info, row_seconds=ROW, **options)
@@ -119,7 +119,7 @@ class EstimateTests(unittest.TestCase):
             # Each point's greedy request and the sampled one that times its decode.
             "context": 2 * sum(request(point - 32, 32) for point in (2048, 4096, 8192)),
             "retrieval": request(1016, 8),    # 2,048 is a curve point: its reply is judged instead
-            "exactness": sum(request(n, 32, per_pass=2.0) for n in cases),
+            "speculative_match": sum(request(n, 32, per_pass=2.0) for n in cases),
             "followup_again": sum(request(n, 8) for n in (500, 520, 540)),
             "history_again": request(100, 32) + request(4000, 32),
         }
@@ -161,9 +161,9 @@ class EstimateTests(unittest.TestCase):
         self.assertNotIn("lower_context", run(required=None)["parts"])
         # A profile that loads the engine once.
         self.assertNotIn("lower_context", run(settings={**PROTOCOL["context"], "measure_lower": False})["parts"])
-        # A plain engine checks no exactness; nor does a served speculative one that cannot decode plainly.
-        self.assertNotIn("exactness", run(info={**INFO, "speculative": False})["parts"])
-        self.assertNotIn("exactness", run(info={**INFO, "plain": False})["parts"])
+        # A plain engine checks no speculative match; nor does a served speculative one that cannot decode plainly.
+        self.assertNotIn("speculative_match", run(info={**INFO, "speculative": False})["parts"])
+        self.assertNotIn("speculative_match", run(info={**INFO, "plain": False})["parts"])
         # The follow-up turns skip when the last does not fit; quality sets beyond the context too.
         short = run(info={**INFO, "max_context": 70})
         self.assertNotIn("followup", short["parts"])
@@ -174,7 +174,7 @@ class EstimateTests(unittest.TestCase):
     def test_a_second_engine_costs_its_load(self):
         separate = run(info={**INFO, "plain": False, "served": False}, load_seconds=7.0)
         shared = run(load_seconds=7.0)
-        self.assertAlmostEqual(separate["parts"]["exactness"] - shared["parts"]["exactness"], 7.0)
+        self.assertAlmostEqual(separate["parts"]["speculative_match"] - shared["parts"]["speculative_match"], 7.0)
 
     def test_parts_that_ran_count_as_they_took(self):
         found = run(measured={"lower_context": 40.0, "load": 12.0, "history": 3.0})
@@ -194,7 +194,7 @@ class EstimateTests(unittest.TestCase):
 
     def test_the_protocol_holds_what_the_estimate_reads(self):
         protocol = load_json(EVAL_DIR / "protocol.json")
-        found = estimate(PREPARED, protocol, ("speed", "quality", "exactness", "context", "heldout", "history",
+        found = estimate(PREPARED, protocol, ("speed", "quality", "speculative_match", "context", "heldout", "history",
                                               "followup"), 8192, observed(), info=INFO)
         self.assertIn("speed", found["parts"])
         self.assertTrue(summary(found).startswith("estimate: about "))

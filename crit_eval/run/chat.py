@@ -312,6 +312,16 @@ class ChatEngine:
                 return with_document(messages, self.text.tokenizer.decode(prompt[len(head):end])), tools
         raise RuntimeError("the prompt is not one the prepared data sends to a server")
 
+    def _events(self, body, logprobs, timeout):
+        """The reply's streamed events. A request for log-probabilities the server refuses (llama-server: not with
+        tools and stream) raises RuntimeError, which callers that can go without them catch."""
+        try:
+            yield from self.server.events("/chat/completions", body, timeout)
+        except urllib.error.HTTPError as error:
+            if logprobs and error.code == 400:
+                raise RuntimeError(f"{self.server.url} refused log-probabilities: {error.msg}") from None
+            raise
+
     def generate(self, prompt, max_new_tokens, on_tokens, prompt_cache=False, sampling=None, logprobs=None,
                  plain=False, thinking_tokens=None):
         """A greedy reply, or with sampling a sampled one (temperature, top_p, top_k, min_p and seed in the request
@@ -334,7 +344,7 @@ class ChatEngine:
         answer, reasoned = [], False
         started = time.monotonic()
         first = last = None
-        for event in self.server.events("/chat/completions", body, self.deadline.seconds(len(prompt), max_new_tokens)):
+        for event in self._events(body, logprobs, self.deadline.seconds(len(prompt), max_new_tokens)):
             telemetry = event.get("crit_telemetry") or telemetry
             if event.get("error"):
                 # A server that fails mid-stream sends its error as an event; say so instead of "no usage".
@@ -432,8 +442,8 @@ class ChatEngine:
                              logprobs=logprobs)
 
     def _generate_plain(self, prompt, max_new_tokens, on_tokens):
-        """Plain greedy on the served speculative engine (crit serve's crit.decode plain): crit-eval's exactness
-        check."""
+        """Plain greedy on the served speculative engine (crit serve's crit.decode plain): crit-eval's speculative
+        match check."""
         return self.generate(prompt, max_new_tokens, on_tokens, plain=True)
 
     def reply(self, prompt, max_new_tokens, top_k):

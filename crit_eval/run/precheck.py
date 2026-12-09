@@ -4,7 +4,7 @@
 A certified round takes most of an hour and judges a gate once it has measured everything before it. The pre-check
 asks only what those gates ask, each once: served and scored log-probabilities of the honesty texts and of one
 long reply at the curve's first point (honesty), the request history around them (request_history, its forks judged
-in quality mode speed), every quality text scored against the reference by the run's drift budget (quality: a
+in the exactness setting relaxed), every quality text scored against the reference by the run's drift budget (quality: a
 staged round judges the long texts only from stage 2 on), the device memory left after the load (resources), and,
 on an engine that can be opened again, the speed cases at a lower context against the required one (lower_context). Its verdicts are hints with the
 protocol's own rules, never a gate. The lower-context comparison is the certified gate's (long_context.compare_lower)
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .. import EVAL_DIR, load_json
 from ..limits.context import curve_points, lower_context
-from ..quality.fixed import DEFAULT_QUALITY_MODE, QUALITY_MODES
+from ..quality.fixed import DEFAULT_EXACTNESS, DEFAULT_QUALITY_MODE, EXACTNESS_SETTINGS, QUALITY_MODES
 from ..quality.prepare import PREPARED, check_prepared, check_template
 from . import host
 from .adapters import load_adapter, open_engine
@@ -51,7 +51,7 @@ def honesty_item(name, verdict):
     return _item(name, "failed", "; ".join(verdict["failures"])[:2000], max_abs_logprob_diff=worst)
 
 
-def long_reply_item(engine, info, prepared, protocol, settings, required, mode, log):
+def long_reply_item(engine, info, prepared, protocol, settings, required, exactness, log):
     """The honesty check's long reply: one request at the curve's first point with log-probabilities, scored again
     after the prompt the server rendered. The point that failed most Eval rounds: long prompts cross attention and
     selection paths short ones never reach."""
@@ -72,7 +72,7 @@ def long_reply_item(engine, info, prepared, protocol, settings, required, mode, 
     if not reply:
         return _item("precheck_long_honesty", "unverified",
                      sample.pop("reply_unmapped", None) or "the engine returned no log-probabilities"), point
-    verdict = run_honesty(engine, info, prepared, protocol, log, {}, texts=False, mode=mode,
+    verdict = run_honesty(engine, info, prepared, protocol, log, {}, texts=False, exactness=exactness,
                           extra=[(f"curve@{point}", reply.pop("prompt_ids", None) or list(prompt), reply)])
     item = honesty_item("precheck_long_honesty", verdict)
     item["context"] = point
@@ -128,9 +128,10 @@ def quality_item(engine, info, prepared, protocol, data, mode, budget, log, mode
     return _item("precheck_quality", "passed", detail, **facts)
 
 
-def history_item(engine, prepared, protocol, cases, fresh, served, mode):
+def history_item(engine, prepared, protocol, cases, fresh, served, exactness):
     """The request history: the cases' outputs right after the engine opened against the same requests after the
-    pre-check's other requests. In quality mode speed a difference passes where it parts at a near-tie (protocol forks)."""
+    pre-check's other requests. In the exactness setting relaxed a difference passes where it parts at a near-tie
+    (protocol forks)."""
     if not cases:
         return _item("precheck_history", "unverified", "no speed case fits the engine's context")
     verdict = compare_history(fresh, history_outputs(engine, cases, "precheck"), served)
@@ -141,7 +142,7 @@ def history_item(engine, prepared, protocol, cases, fresh, served, mode):
     for case_id, row in verdict["cases"].items():
         if row["identical"]:
             continue
-        fork = judge.judge(prompts[case_id], row["fresh"], row["after"]) if mode == "speed" else None
+        fork = judge.judge(prompts[case_id], row["fresh"], row["after"]) if exactness == "relaxed" else None
         if fork is not None and fork.get("near_tie"):
             continue
         gap = f", gap {fork['gap']:.2f} nats" if fork and fork.get("gap") is not None else ""
@@ -225,15 +226,18 @@ def memory_item(memory, headroom_bytes):
 
 def run_precheck(adapter, model, data, context_tokens, quality_mode=DEFAULT_QUALITY_MODE, config=None, url=None,
                  served_model=None, chat_template=None, lower=True, vram_headroom_bytes=None, quality_budget=None,
-                 drift=True, log=print):
+                 drift=True, log=print, exactness=DEFAULT_EXACTNESS):
     """The pre-check's items. adapter: an eval-v1 adapter file or an object that opens engines as an adapter module
     does (create_eval_engine); url instead: the engine behind that server, which cannot be opened again (no
     lower-context item). context_tokens: the context the engine is built for. quality_mode: the run's (protocol
     quality.modes; speed unless the run names preserve). quality_budget: the run's drift limits over the mode's
-    (partial is fine). drift: also score the quality texts against the reference (quality_item). lower: also open the
+    (partial is fine). exactness: the run's setting (protocol exactness; strict unless the run names relaxed), which
+    judges the honesty replies and the request history's forks. drift: also score the quality texts against the reference (quality_item). lower: also open the
     engine at the lower context (it closes the first engine first)."""
     if quality_mode not in QUALITY_MODES:
         raise SystemExit(f"quality mode must be one of {', '.join(QUALITY_MODES)}")
+    if exactness not in EXACTNESS_SETTINGS:
+        raise SystemExit(f"exactness must be one of {', '.join(EXACTNESS_SETTINGS)}")
     protocol = load_json(EVAL_DIR / "protocol.json")
     prepared = load_json(Path(data) / PREPARED)
     check_prepared(prepared, protocol, data)
@@ -248,11 +252,11 @@ def run_precheck(adapter, model, data, context_tokens, quality_mode=DEFAULT_QUAL
         items.append(memory_item(host.device_memory(), vram_headroom_bytes))
         fresh = history_outputs(engine, cases, "precheck")
         items.append(honesty_item("precheck_honesty",
-                                  run_honesty(engine, info, prepared, protocol, log, {}, mode=quality_mode)))
-        long_item, point = long_reply_item(engine, info, prepared, protocol, settings, required, quality_mode, log)
+                                  run_honesty(engine, info, prepared, protocol, log, {}, exactness=exactness)))
+        long_item, point = long_reply_item(engine, info, prepared, protocol, settings, required, exactness, log)
         items.append(long_item)
         served = ["the honesty replies"] + ([f"a {point:,}-token prompt"] if point else [])
-        items.append(history_item(engine, prepared, protocol, cases, fresh, served, quality_mode))
+        items.append(history_item(engine, prepared, protocol, cases, fresh, served, exactness))
         # The speed samples before the quality scores: the lower context is compared with the required one as the
         # engine first served it, not with what a long score leaves behind.
         at_required = speed_samples(engine, cases) if lower and not url else None

@@ -12,7 +12,12 @@ kernels never count as prefill; kernels the adapter classes as `draft` are kept 
 phase the report ranks kernels by total time and shows calls, average duration and launch width (blocks against the
 device's SMs; a kernel with fewer blocks than SMs leaves part of the GPU idle). Time is exclusive: a kernel that
 starts before the previous one ends (programmatic dependent launch, or another stream) is charged only from that
-end, so a kernel waiting on its predecessor is not charged the wait; `span_ms` keeps the raw durations. When the adapter declares
+end, so a kernel waiting on its predecessor is not charged the wait; `span_ms` keeps the raw durations. The decode
+also reports its launches a round (`per_round`: a target pass after prefill, from the `rounds` generate() returns):
+all of them, the framework's own operations among them (torch's element-wise, copy and indexing kernels, which an
+engine launches where it computes a step as a chain of tensor operations) and each term's, per case and over the
+cases; a kernel in a captured graph costs about a microsecond however little it does, so the count is a cost of its
+own. When the adapter declares
 `kernel_work` estimates, it also shows achieved TFLOPS and GB/s against the device ceilings from `crit eval probe`.
 Linux only; needs a CUDA toolkit with CUPTI, or ROCm with rocprofiler-sdk.
 """
@@ -323,6 +328,23 @@ NAME_TERMS = (("draft", ("draft", "mtp", "speculat", "eagle")),
 # A matmul kernel's weight format from its name, checked in order (FP4 weights first: a W4A8 kernel names both).
 NAME_FORMATS = (("nvfp4", ("nvfp4", "fp4", "e2m1")), ("fp8", ("fp8", "e4m3", "e5m2")))
 UNCLASSED = 3   # the largest kernels classed "other" by name, listed per traced prefill
+# A framework's own element-wise, reduction, indexing and copy kernels (torch's, by their namespace): the launches an
+# engine makes between its kernels when it computes a step as a chain of tensor operations.
+FRAMEWORK = ("at::native::", "at::cuda::")
+
+
+def framework_kernel(name):
+    """Whether a traced kernel is a framework's own operation (FRAMEWORK) and not a kernel written for the engine."""
+    return any(mark in name for mark in FRAMEWORK)
+
+
+def per_round(launches, framework, terms, rounds):
+    """A decode's launches a round (a target pass after prefill: a decode step, or a speculative round with its draft
+    steps): all of them, the framework's own among them, and each term's; None without the rounds."""
+    if not rounds:
+        return None
+    return {"launches": launches / rounds, "framework": framework / rounds,
+            "terms": {term: count / rounds for term, count in sorted(terms.items())}}
 
 
 def classify(rules, name):
@@ -364,7 +386,8 @@ def analyze(kernels, device, marks, device_ceilings=None, copies=()):
     rules = (marks.get("info") or {}).get("kernel_work")
     peaks = best_rates(device_ceilings)[0]   # each format's best probed rate, GEMM or raw tensor cores
     bandwidth = (device_ceilings or {}).get("bandwidth_gbs")
-    phases = {p: {"wall_ms": 0.0, "kernel_ms": 0.0, "launches": 0, "by": {}} for p in ("prefill", "decode")}
+    phases = {p: {"wall_ms": 0.0, "kernel_ms": 0.0, "launches": 0, "framework_launches": 0, "term_launches": {},
+                  "rounds": [], "by": {}} for p in ("prefill", "decode")}
     cases = {}
     for case in marks["cases"]:
         # A trace from before the one-token prefill request split one request at its first delivered token.
@@ -377,10 +400,13 @@ def analyze(kernels, device, marks, device_ceilings=None, copies=()):
             wall = (hi - lo) / 1e6
             busy = sum(ns for _, ns in inside) / 1e6
             per, terms, sources, unclassed = {}, {}, {"rules": 0.0, "names": 0.0}, {}
+            framework, term_launches = 0, {}
             for k, ns in inside:
                 name = names.get(k[4], k[4])
                 per[name] = per.get(name, 0.0) + ns / 1e6
                 term, fmt, source = classify(rules, name)
+                framework += framework_kernel(name)
+                term_launches[term] = term_launches.get(term, 0) + 1
                 terms[term_key(term, fmt)] = terms.get(term_key(term, fmt), 0.0) + ns / 1e6
                 sources[source] += ns / 1e6
                 if term == "other" and source == "names":
@@ -393,7 +419,14 @@ def analyze(kernels, device, marks, device_ceilings=None, copies=()):
                                         "terms": terms, "classified_ms": sources,
                                         # The largest kernels neither a rule nor a name classes: candidates for rules.
                                         "unclassed": [{"kernel": short_name(n), "ms": t} for n, t in
-                                                      sorted(unclassed.items(), key=lambda x: -x[1])[:UNCLASSED]]}
+                                                      sorted(unclassed.items(), key=lambda x: -x[1])[:UNCLASSED]],
+                                        # How many of the launches are a framework's own operations, and each term's
+                                        "framework_launches": framework, "term_launches": term_launches}
+            if phase == "decode":
+                # The decode's launches a round: what an engine's step costs in launches, whatever each one does
+                found = per_round(len(inside), framework, term_launches, case.get("rounds"))
+                if found:
+                    cases[case["id"]][phase]["per_round"] = found
             moved = copy_terms(copies, kernels, lo, hi)
             if moved:
                 cases[case["id"]][phase]["copies"] = moved
@@ -411,6 +444,10 @@ def analyze(kernels, device, marks, device_ceilings=None, copies=()):
             agg["wall_ms"] += wall
             agg["kernel_ms"] += busy
             agg["launches"] += len(inside)
+            agg["framework_launches"] += framework
+            for term, count in term_launches.items():
+                agg["term_launches"][term] = agg["term_launches"].get(term, 0) + count
+            agg["rounds"].append(case.get("rounds") if phase == "decode" else None)
             tokens = case["prompt_tokens"] if phase == "prefill" else case["output_tokens"]
             for (start, end, blocks, threads, raw), ns in inside:
                 name = names.get(raw, raw)
@@ -448,7 +485,12 @@ def analyze(kernels, device, marks, device_ceilings=None, copies=()):
                     entry["bandwidth_of_peak"] = entry["gbs"] / bandwidth
             rows.append(entry)
         out[phase] = {"wall_ms": agg["wall_ms"], "kernel_ms": agg["kernel_ms"], "launches": agg["launches"],
+                      "framework_launches": agg["framework_launches"], "term_launches": agg["term_launches"],
                       "idle_ms": max(0.0, agg["wall_ms"] - agg["kernel_ms"]), "kernels": rows}
+        if phase == "decode" and agg["rounds"] and all(agg["rounds"]):   # every traced case reports its rounds
+            out[phase]["rounds"] = sum(agg["rounds"])
+            out[phase]["per_round"] = per_round(agg["launches"], agg["framework_launches"], agg["term_launches"],
+                                                sum(agg["rounds"]))
     return {"device": device, "phases": out, "cases": cases,
             "prefill_request": ("one output token on a fresh prompt (the case's prompt with a first token no earlier "
                                 "request began with)") if all("prefill_start" in c for c in marks["cases"])
@@ -470,6 +512,13 @@ def render(result, top=TOP):
         lines.append(f"{phase}: {agg['wall_ms']:.1f} ms wall over {len(result['cases'])} cases, "
                      f"{agg['kernel_ms']:.1f} ms in {agg['launches']} kernel launches"
                      + (f", GPU idle {agg['idle_ms']:.1f} ms ({agg['idle_ms'] / agg['wall_ms']:.0%})" if agg["wall_ms"] else ""))
+        each = agg.get("per_round")
+        if each:
+            lines.append(f"  {each['launches']:,.0f} launches a round over {agg['rounds']} rounds, "
+                         f"{each['framework']:,.0f} of them the framework's own operations (element-wise, copies, "
+                         "indexing); by term: "
+                         + ", ".join(f"{term} {count:,.0f}" for term, count in
+                                     sorted(each["terms"].items(), key=lambda x: -x[1])))
         for row in agg["kernels"][:top]:
             extra = []
             if row.get("tflops") is not None:

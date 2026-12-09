@@ -38,7 +38,7 @@ def run_full(*args, **options):
 
 SUITE = prepare.suite_identity()  # prepared data must come from the suite Eval runs
 # What every result holds before its parts run (crit_eval.run.runner): the run's requirements and the required context.
-MEASURED = {"requirements": {"exactness": "reported", "quality_mode": "preserve"}, "context": {"tokens": None, "reason": "not given", "missing": []}}
+MEASURED = {"requirements": {"exactness": "strict", "speculative_match": "reported", "quality_mode": "preserve"}, "context": {"tokens": None, "reason": "not given", "missing": []}}
 # A measured speed case as crit_eval.run.speed records one: the outputs the repeatable gate compared, its stalls
 # and its tool calls (None: none to report).
 CASE = {"status": "measured", "repeatable": True, "outputs": 2, "stalls": None, "tool_calls": None}
@@ -258,7 +258,7 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(speed["complete"])
             # An adapter's engine replies with no log-probabilities: quality is measured over the chat API.
             self.assertEqual(result["quality"]["status"], "unsupported")
-            self.assertTrue(result["exactness"]["passed"])
+            self.assertTrue(result["speculative_match"]["passed"])
             room = result["headroom"]
             self.assertEqual(room["draft_width"], 4)
             self.assertAlmostEqual(room["pass_floor_ms"], 1.0)
@@ -544,6 +544,7 @@ PROTOCOLS = {
     "crit-eval-v0.8.2": "5ccb432eea193b9e5474aa47b762f3946621b38b945680118bc23fa3fab806b8",  # release 0.8.2: speed judges a checkpoint's quantized activations by their measured allowance
     "crit-eval-v0.9.0": "4f5a69f495b56c277c2c49b203119cbd7100c22efa62b3d5c9d6a57c64378bbb",  # release 0.9.0: every request built from its case's one definition; the 16-bit baseline and canaries reported
     "crit-eval-v0.9.1": "d02d72fe8e906865b3896b1235d64e60f66def79c3ea208476791ba3f80109ca",  # release 0.9.1: an engine that computes on the host is measured on a quiet host (host_quiet)
+    "crit-eval-v0.10.0": "04cfff4003f55029ded90755029cd37c6413a4507a9d8b45e674d1de0d49ce6e",  # release 0.10.0: the exactness setting strict | relaxed; speculative_match
 }
 
 
@@ -1970,6 +1971,29 @@ class SampledSpeedTests(unittest.TestCase):
         gate = status._sampling_gate({"sampled_speed": found})
         self.assertEqual(gate["state"], "unmeasured")
 
+    def test_a_case_whose_log_probabilities_the_server_refuses_is_skipped_by_the_sampling_check(self):
+        # llama-server refuses logprobs with tools and stream: the tool case is skipped, the others are judged.
+        protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
+        prepared = {"speed": [{"id": "chat", "prompt_ids": [1, 2], "output_tokens": 2},
+                              {"id": "tool", "prompt_ids": [1, 3], "output_tokens": 2}],
+                    "sampling": {"temperature": 1.0}, "valid_vocab": 8}
+        row = {"token": 5, "top": [[5, math.log(0.6)], [6, math.log(0.4)]]}
+
+        def send(engine, request):
+            if request["logprobs"] and request["prompt_ids"] == [1, 3]:
+                raise RuntimeError("refused log-probabilities")
+            return None, {}, [row, row]
+        engine = SimpleNamespace(generate_sampled=None)
+        with patch.object(speed, "send", send), \
+                patch.object(speed, "case_request", lambda case, *a, **k: {"prompt_ids": case["prompt_ids"], **k}):
+            found = speed.run_sampling_check(engine, {"max_context": 64}, prepared, protocol, lambda m: None)
+            self.assertEqual(found["status"], "measured")
+            self.assertEqual(list(found["cases"]), ["chat"])
+            self.assertIn("refused", found["skipped"]["tool"])
+            prepared["speed"] = prepared["speed"][1:]
+            found = speed.run_sampling_check(engine, {"max_context": 64}, prepared, protocol, lambda m: None)
+            self.assertEqual(found["status"], "unsupported")
+
     def test_processed_distribution_applies_temperature_top_k_top_p_and_min_p(self):
         logprobs = [math.log(p) for p in (0.5, 0.3, 0.15, 0.05)]
         self.assertEqual([round(p, 6) for p in metrics.processed_distribution(logprobs, {"temperature": 1.0})],
@@ -2384,15 +2408,20 @@ class StatusTests(unittest.TestCase):
             current = result["status"]
             self.assertFalse({"verdict", "next"} & set(current))
             gates = {g["name"]: g["state"] for g in current["gates"]}
-            # Exactness is reported by default, so it is a note rather than a gate.
+            # The run is judged in the strict setting (the default), which requires the speculative match: a gate
+            # rather than a note; the mock states no exactness levels, so the exactness gate is left out (the checks
+            # hold it to the setting).
             # The fixture's prepared data predates the held-out prompts: generality is unmeasured, not failed.
             # The fixture samples 12 tokens, fewer than the sampling check judges (SampledSpeedTests run it).
             self.assertEqual(gates, {"coverage": "pass", "repeatable": "pass", "request_history": "pass",
                                      "prompt_cache": "unmeasured", "quality": "unmeasured", "sampling": "unmeasured",
                                  "capacity": "unmeasured", "retrieval": "unmeasured", "lower_context": "unmeasured",
                                  "concurrency": "unmeasured", "generality": "unmeasured",
-                                 "host_quiet": "pass"})   # the mock computes nothing on the host
-            self.assertIn("exactness reported: 2/2 cases equal plain greedy", current["notes"])
+                                 "host_quiet": "pass",   # the mock computes nothing on the host
+                                 "speculative_match": "pass"})
+            (match,) = [g for g in current["gates"] if g["name"] == "speculative_match"]
+            self.assertEqual(match["detail"], "2/2 cases equal plain greedy")
+            self.assertFalse([note for note in current["notes"] if note.startswith("speculative match reported")])
             self.assertIsNotNone(status.headline_decode(current["kpis"])["speed_of_light"])
             self.assertIsNotNone(current["kpis"]["ttft"]["fraction_of_floor"])
             self.assertIn("ttft", status.render(current))
@@ -2459,25 +2488,30 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result["headroom"]["projection"]["probed_width"], 6)
         self.assertEqual(len(result["headroom"]["cases"]["short"]["tokens_by_width"]), 7)
 
-    def test_run_sets_its_own_drift_budget_and_can_require_exactness(self):
+    def test_run_sets_its_own_drift_budget_and_can_require_the_speculative_match(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)
             fixture(data)
             config = {"max_context": 128}
             budget = {"ppl_ratio_max": 1.5, "kld_mean_max": 1.0, "kld_p99_max": 10.0}
             result = run_full(MOCK, "unused-model", data, data / "result.json", config, warmups=0, repetitions=2,
-                                log=lambda message: None, quality_budget=budget, exactness="required")
+                                log=lambda message: None, quality_budget=budget, speculative_match="reported")
             # crit eval reference judges the quality sets by the run's budget (QualityTests); a run that names no
-            # quality mode judges in speed.
-            self.assertEqual(result["requirements"], {"quality_budget": budget, "exactness": "required",
-                                                      "quality_mode": "speed"})
+            # quality mode judges in speed, and one that names no exactness setting in strict, which judges the
+            # speculative match required whatever the run chose (protocol speculative_match.settings).
+            self.assertEqual(result["requirements"], {"quality_budget": budget, "exactness": "strict",
+                                                      "speculative_match": "required", "quality_mode": "speed"})
             gates = {g["name"]: g["state"] for g in result["status"]["gates"]}
-            self.assertEqual(gates["exactness"], "pass")
+            self.assertEqual(gates["speculative_match"], "pass")
+            # The old flag's values are refused as the setting, naming the new field.
+            with self.assertRaisesRegex(SystemExit, "now speculative_match"):
+                run_full(MOCK, "unused-model", data, data / "old.json", config, warmups=0, repetitions=1,
+                         log=lambda message: None, exactness="required")
             with self.assertRaises(SystemExit):
                 run_full(MOCK, "unused-model", data, data / "bad.json", config, warmups=0, repetitions=1,
                            log=lambda message: None, quality_budget={"kld_max": 1.0})
 
-    def test_exactness_runs_on_the_loaded_engine_when_it_decodes_plain_greedy(self):
+    def test_the_speculative_match_runs_on_the_loaded_engine_when_it_decodes_plain_greedy(self):
         opened = []
         original = adapters.open_engine
 
@@ -2492,13 +2526,14 @@ class StatusTests(unittest.TestCase):
                 for plain, engine, opens in ((True, "shared", [True]), (False, "separate", [True, False])):
                     opened.clear()
                     result = run_full(MOCK, "unused-model", data, data / "result.json",
-                                        {"max_context": 128, "plain": plain}, parts=("speed", "exactness"),
-                                        warmups=0, repetitions=2, log=lambda message: None, exactness="required")
+                                        {"max_context": 128, "plain": plain}, parts=("speed", "speculative_match"),
+                                        warmups=0, repetitions=2, log=lambda message: None,
+                                        speculative_match="required")
                     self.assertEqual(opened, opens)
-                    self.assertEqual(result["exactness"]["engine"], engine)
-                    self.assertTrue(result["exactness"]["identical"])
+                    self.assertEqual(result["speculative_match"]["engine"], engine)
+                    self.assertTrue(result["speculative_match"]["identical"])
                     # Plain decoding is one target pass per token, whichever engine ran it.
-                    self.assertGreater(result["exactness"]["step_ms"], 0)
+                    self.assertGreater(result["speculative_match"]["step_ms"], 0)
         finally:
             runner.open_engine = speed.open_engine = original
 
@@ -2530,17 +2565,22 @@ class StatusTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "measured with crit-eval-v5; its status is the one stored in it"):
                 status.status_of(path, protocol)
 
-    def test_differences_from_plain_greedy_fail_only_when_exactness_is_required(self):
+    def test_differences_from_plain_greedy_fail_only_when_the_speculative_match_is_required(self):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
         exact = {"cases": {"a": {"identical": False, "first_difference": 7}}}
         base = {**MEASURED, "engine": {"speculative": True},
                 "speed": speed_part({"a": {}})}
-        reported = status.build({**base, "exactness": {**exact, "mode": "reported"}}, protocol)
-        self.assertNotIn("exactness", [g["name"] for g in reported["gates"]])
+        reported = status.build({**base, "speculative_match": {**exact, "mode": "reported"}}, protocol)
+        self.assertNotIn("speculative_match", [g["name"] for g in reported["gates"]])
         self.assertIn("a differs at token 7; the quality budget judges the output", reported["notes"][0])
-        required = status.build({**base, "requirements": {"exactness": "required", "quality_mode": "preserve"},
-                                 "exactness": {**exact, "mode": "required"}}, protocol)
-        self.assertEqual({g["name"]: g["state"] for g in required["gates"]}["exactness"], "fail")
+        required = status.build({**base, "requirements": {"exactness": "strict", "speculative_match": "required",
+                                                          "quality_mode": "preserve"},
+                                 "speculative_match": {**exact, "mode": "required"}}, protocol)
+        self.assertEqual({g["name"]: g["state"] for g in required["gates"]}["speculative_match"], "fail")
+        # A result from before the setting recorded the check as exactness: read and judged the same.
+        old = status.build({**base, "requirements": {"exactness": "required", "quality_mode": "preserve"},
+                            "exactness": {**exact, "mode": "required"}}, protocol)
+        self.assertEqual({g["name"]: g["state"] for g in old["gates"]}["speculative_match"], "fail")
 
     def test_end_to_end_score_is_a_fact_and_gaps_carry_no_end_to_end_gain(self):
         speed = {"cases": {
@@ -2666,7 +2706,7 @@ class StatusTests(unittest.TestCase):
             with self.assertRaises(SystemExit):  # one pinned text per data directory
                 pin.pin(MOCK, "unused-model", data, config, log=lambda message: None)
             result = run_full(MOCK, "unused-model", data, data / "result.json", config, warmups=0, repetitions=2,
-                                log=lambda message: None, parts=("speed", "exactness"))
+                                log=lambda message: None, parts=("speed", "speculative_match"))
             speed = result["speed"]
             self.assertEqual(speed["decode_text"], {"source": "pinned", "sha256": pinned["sha256"],
                                                     "pinned_by": pinned["engine"]})
@@ -3430,14 +3470,14 @@ class QualityTests(unittest.TestCase):
                 scored.append((list(prompt), list(continuation), prompt_rows))
                 return {"continuation": [{"logprob": -0.5, "top": [[5, -0.5]]}] * len(continuation)}
         found = quality_checks.run_honesty(Engine(), {}, {"quality": texts}, protocol, lambda m: None, {},
-                                           mode="preserve")
+                                           exactness="strict")
         # The conversations only: a long text's reply would prefill its prompt twice more for the same path.
         self.assertEqual([r["id"] for r in found["replies"]], ["tides", "letter"])
         self.assertEqual(len(replied), 2)
         # The long-context curve's reply, served with its log-probabilities already, is scored once and judged alike.
         curve = {"tokens": [5, 5], "logprobs": [-0.5, -0.5], "top": [[[5, -0.5]], [[5, -0.5]]]}
         more = quality_checks.run_honesty(Engine(), {}, {"quality": texts}, protocol, lambda m: None, {}, texts=False,
-                                  extra=[("curve@32768", [9] * 40, curve)], mode="preserve")
+                                  extra=[("curve@32768", [9] * 40, curve)], exactness="strict")
         self.assertEqual(([r["id"] for r in more["replies"]], len(replied), scored[-1]),
                          (["curve@32768"], 2, ([9] * 40, [5, 5], False)))
         merged = quality_checks.merge_honesty({"honesty": found, "sets": {}, "timing": {}}, more)
@@ -3446,7 +3486,7 @@ class QualityTests(unittest.TestCase):
         more["failures"], more["passed"] = ["curve@32768: differs"], False
         self.assertFalse(quality_checks.merge_honesty({"honesty": found, "sets": {}}, more)["passed"])
 
-    def test_speed_honesty_bounds_paths_that_round_apart(self):
+    def test_relaxed_honesty_bounds_paths_that_round_apart(self):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
         texts = [{"id": "tides", "set": "conversations", "prompt_ids": [1, 2, 3]}]
 
@@ -3460,17 +3500,18 @@ class QualityTests(unittest.TestCase):
                                              {"logprob": -0.7, "top": [[6, -0.7]]}]}
             return Engine()
 
-        def check(shift, mode):
+        def check(shift, exactness):
             return quality_checks.run_honesty(engine(shift), {}, {"quality": texts}, protocol, lambda m: None, {},
-                                              mode=mode)
-        self.assertFalse(check(0.05, "preserve")["passed"])          # 5e-2 > 1e-3
-        rounded = check(0.05, "speed")
+                                              exactness=exactness)
+        self.assertFalse(check(0.05, "strict")["passed"])          # 5e-2 > 1e-3
+        rounded = check(0.05, "relaxed")
         self.assertEqual((rounded["passed"], rounded["tolerance"], rounded["mean_tolerance"]), (True, 2.0, 0.1))
+        self.assertEqual(rounded["judged_by"], {"setting": "relaxed"})
         self.assertAlmostEqual(rounded["replies"][0]["mean_abs_logprob_diff"], 0.025)
-        self.assertFalse(check(0.4, "speed")["passed"])       # mean 0.2 over the bound
-        self.assertFalse(check(2.5, "speed")["passed"])       # one position past 2 nats
+        self.assertFalse(check(0.4, "relaxed")["passed"])       # mean 0.2 over the bound
+        self.assertFalse(check(2.5, "relaxed")["passed"])       # one position past 2 nats
 
-    def test_an_engine_that_states_its_exactness_is_judged_by_it_in_either_mode(self):
+    def test_an_engine_that_states_its_exactness_is_judged_by_it_in_either_setting(self):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
         texts = [{"id": "tides", "set": "conversations", "prompt_ids": [1, 2, 3]}]
 
@@ -3481,11 +3522,12 @@ class QualityTests(unittest.TestCase):
             def score(self, prompt, continuation, top_k, prompt_rows=True):
                 return {"continuation": [{"logprob": -0.55, "top": [[5, -0.55]]}, {"logprob": -0.7, "top": [[6, -0.7]]}]}
 
-        def check(mode, decode=None, prompt=None, **info):
+        def check(setting, decode=None, prompt=None, **info):
             if decode:
                 info = {"exactness": {"asked": {"decode": decode, "prompt": prompt}}}
-            return quality_checks.run_honesty(Engine(), info, {"quality": texts}, protocol, lambda m: None, {}, mode=mode)
-        for mode in ("preserve", "speed"):
+            return quality_checks.run_honesty(Engine(), info, {"quality": texts}, protocol, lambda m: None, {},
+                                              exactness=setting)
+        for mode in ("strict", "relaxed"):
             # Exact (or declared) prompt rows are the bits of the same token decoded: the two paths agree.
             for decode, prompt in (("row-exact", "exact"), ("declared", "declared")):
                 found = check(mode, decode, prompt)
@@ -3495,14 +3537,14 @@ class QualityTests(unittest.TestCase):
             for decode, prompt in (("row-exact", "row-exact"), ("repeatable", "repeatable"), ("repeatable", "exact")):
                 found = check(mode, decode, prompt)
                 self.assertEqual((found["passed"], found["tolerance"], found["mean_tolerance"]), (True, 2.0, 0.1))
-        # An engine that states none, or states it wrongly, is judged by its quality mode.
-        self.assertEqual(check("preserve")["judged_by"], {"quality_mode": "preserve"})
-        self.assertFalse(check("preserve")["passed"])
-        self.assertTrue(check("speed", exactness={"asked": {"prompt": "exact"}})["passed"])
-        self.assertEqual(check("speed", exactness={"asked": {"decode": "bitwise", "prompt": "exact"}})["judged_by"],
-                         {"quality_mode": "speed"})
+        # An engine that states none, or states it wrongly, is judged by the run's exactness setting.
+        self.assertEqual(check("strict")["judged_by"], {"setting": "strict"})
+        self.assertFalse(check("strict")["passed"])
+        self.assertTrue(check("relaxed", exactness={"asked": {"prompt": "exact"}})["passed"])
+        self.assertEqual(check("relaxed", exactness={"asked": {"decode": "bitwise", "prompt": "exact"}})["judged_by"],
+                         {"setting": "relaxed"})
         self.assertIsNone(quality_checks.asked_exactness({"exactness": {"asked": None, "prompt": "exact"}}))
-        gate = status._quality_gate({"quality": {"sets": {}, "honesty": check("speed", "row-exact", "exact")}})
+        gate = status._quality_gate({"quality": {"sets": {}, "honesty": check("relaxed", "row-exact", "exact")}})
         self.assertIn("judged at the exact prompt rows and row-exact decode rows the engine asks: tolerance 0.001",
                       gate["detail"])
 
@@ -3529,7 +3571,7 @@ class QualityTests(unittest.TestCase):
 
         def check(served_top):
             return quality_checks.run_honesty(engine(served_top), {}, {"quality": texts}, protocol, lambda m: None, {},
-                                              mode="speed")
+                                              exactness="relaxed")
         served = [pair for pair in scored_top if pair[0] != 3]   # top_k - 1 entries, as _reply_rows leaves them
         self.assertTrue(check(served)["passed"])
         # The served list full, with a token the scored list does not hold far above the edge: a real disagreement.
@@ -4117,13 +4159,14 @@ class LongPromptTests(unittest.TestCase):
         self.assertEqual(gates["repeatable"]["state"], "pass")
         self.assertEqual(gates["request_history"]["state"], "fail")
         self.assertIn("short differs at token 0", gates["request_history"]["detail"])
-        # A gate in every exactness mode.
-        self.assertEqual(drifting["requirements"]["exactness"], "reported")
+        # A gate in every exactness setting, the default strict among them.
+        self.assertEqual(drifting["requirements"]["exactness"], "strict")
 
     def test_gates_of_parts_not_run_are_unmeasured(self):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
         result = {"protocol": protocol["protocol"], "engine": {"speculative": False},
-                  "requirements": {"exactness": "reported", "quality_mode": "preserve"},
+                  "requirements": {"exactness": "strict", "speculative_match": "reported",
+                                   "quality_mode": "preserve"},
                   "speed": speed_part({"a": {}}),
                   "context": {"tokens": 8192, "points": {"8192": {"status": "measured"}},
                               "decode_text": {"source": "generated", "reason": "a fixture"}}}
@@ -4135,7 +4178,7 @@ class LongPromptTests(unittest.TestCase):
 
         def result(*identical):
             return {**MEASURED, "engine": {"speculative": True}, "label": "parent",
-                    "exactness": {"mode": "reported", "cases": {cid: {"identical": same, "first_difference": None if same else 3}
+                    "speculative_match": {"mode": "reported", "cases": {cid: {"identical": same, "first_difference": None if same else 3}
                                                                 for cid, same in zip("abc", identical)}}}
         notes = status.build(result(True, False, False), protocol, result(True, True, True))["notes"]
         self.assertTrue(any("plain-greedy equality fell from 3/3 (parent) to 1/3 (b, c now differ)" in n

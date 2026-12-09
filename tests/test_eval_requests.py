@@ -99,7 +99,7 @@ class RoundRequestTests(unittest.TestCase):
             requests_stream.stream()
         parts = check(self, seen, requests_stream.fixture())
         # The sampling check takes the sampled suite's warmup replies, asked with its log-probabilities.
-        self.assertLessEqual({"speed", "sampled_speed", "heldout", "exactness", "history", "followup", "context",
+        self.assertLessEqual({"speed", "sampled_speed", "heldout", "speculative_match", "history", "followup", "context",
                               "retrieval"}, parts)
 
     def test_the_parts_that_ask_a_case_outside_a_round_build_its_request_too(self):
@@ -133,7 +133,11 @@ class RoundRequestTests(unittest.TestCase):
                         for c in calls})
         self.assertEqual([json.loads(c) for c in found], PINNED["calls"])
         bodies, _ = requests_stream.served_stream()
-        self.assertEqual(sorted(set(bodies)), PINNED["served"])
+        # One request is new and changes no score: the sampling check goes on to the tool case's sampled reply with
+        # log-probabilities after the fake server's first one fails (a case a server refuses is skipped, 3c2b5e6),
+        # where v0.8.3 stopped at the first failure. The check stays unsupported on this server either way.
+        self.assertEqual(sorted(set(bodies) - {"19b1852c7d22baa6"}), PINNED["served"])
+        self.assertIn("19b1852c7d22baa6", bodies)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ crit eval pin --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR [--
 crit eval reference --model MODEL_DIR --data EVAL_DATA_DIR [--no-allowance] [--no-baseline] [--canaries]
 crit eval fetch --model MODEL_DIR --data EVAL_DATA_DIR [--packages FOLDER_OR_URL]
 crit eval pack --data EVAL_DATA_DIR --packages FOLDER
-crit eval run --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR --device device.json [--context TOKENS] [--quality-mode preserve] --out result.json
+crit eval run --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR --device device.json [--context TOKENS] [--quality-mode preserve] [--exactness relaxed] --out result.json
 crit eval run --url http://127.0.0.1:8000/v1 --model MODEL_DIR --data EVAL_DATA_DIR --context TOKENS --out result.json
 crit eval status result.json [--baseline earlier.json] [--device device.json] [--data EVAL_DATA_DIR] [--kernels kernels.json]
 crit eval compare a.json b.json
@@ -35,11 +35,14 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   quality set, including texts of 1K-, 4K- and 32K-token prompts (the run's [quality
   mode](MEASUREMENTS.md#quality) sets that budget: how much drift from the checkpoint the engine may
   trade for speed, `speed` by default), and its served replies score
-  alike (honesty); follow-up turns run again after everything else answer as they did first,
+  alike (honesty), as the run's [exactness setting](MEASUREMENTS.md#exactness-setting) asks: `strict` by
+  default, the bits of the same token on both paths and no output difference anywhere, or `relaxed`,
+  repeatable rows that may round apart, bounded and allowed to fork at near-ties (`--exactness relaxed`);
+  an engine that states the levels its rows keep keeps the setting's (exactness); follow-up turns run again after everything else answer as they did first,
   whatever the engine served from a prompt cache (prompt_cache); the
   engine serves a request at the required context, answers facts placed at the start, middle
   and end of long prompts up to it verbatim (retrieval) and is not slower at a lower context;
-  with `--exactness required`, speculative output equals plain greedy; sampled tokens follow the
+  with `--speculative-match required`, speculative output equals plain greedy; sampled tokens follow the
   model's sampling distribution ([sampling](MEASUREMENTS.md#sampling-check)); against a baseline (normally the
   run's first candidate, whose stage 1 measured them), the held-out prompts keep up (generality); requests served at
   once decode what each decodes alone and ran together (concurrency); an engine that computes on the host was
@@ -342,7 +345,7 @@ required context.
 |---|---|---|
 | 1 | each speed case once; the held-out prompts; quality on every set up to 2,048 tokens with the honesty check; the request history on the shortest speed case | decode, prefill and time to first token with its floor (`speed.ttft_floor_ms`, the shortest prompt's); the held-out decode, every later Eval's generality baseline, and the generality gate against a baseline; the quality gate; the history gate; the memory the required context needs at the engine's `kv_bytes_per_token` against what the load left free (`context.fit`; unmeasured without that count); decode projected to the required context from every context measured (`context.creep`) |
 | 2 | the speed cases under 8,192 prompt tokens once more, compared with their stage 1 request (a second and third time when they disagree); the follow-up turns; the longer quality sets and any stage 1 had no room for; the long-context curve's first point (32,768 tokens) and retrieval below it | the repetitions' spread; prompt-cache KPIs; long-text quality and the honesty check's long reply; long-context time to first token, decode and retrieval |
-| 3 | the sampled suite at one seed after a warmup that serves the sampling check; exactness on the two shortest cases; the follow-up turns again | sampled decode and the sampling gate; exactness; the prompt-cache gate |
+| 3 | the sampled suite at one seed after a warmup that serves the sampling check; the speculative match on the two shortest cases; the follow-up turns again | sampled decode and the sampling gate; the speculative match; the prompt-cache gate |
 
 Stage 1 runs on every engine, but not blindly: after its first speed case it prices each further case and quality set
 at the rates measured so far, and leaves out one that would pass the budget (`over_budget`; a speed case left out
@@ -369,10 +372,10 @@ not measured.
 
 ### Pre-check
 
-`crit eval precheck --adapter A|--url U --model M --data D --context N [--quality-mode preserve]` asks, in
+`crit eval precheck --adapter A|--url U --model M --data D --context N [--quality-mode preserve] [--exactness relaxed]` asks, in
 minutes, the gates a candidate most often fails a whole round on, each once: the honesty check on the short honesty
 texts and on one long reply at the curve's first point (scored after the prompt the server rendered), the request
-history around those requests (its forks judged in `speed`), the device memory left after the load and, with
+history around those requests (its forks judged in the exactness setting `relaxed`), the device memory left after the load and, with
 an adapter, the shortest and longest speed cases on an engine opened again at the lower context against the required
 one (twice the protocol's tolerance: one sample each). It prints what failed, exits 4 when something did, and writes
 the items with `--out`. Its verdicts are hints under the protocol's rules, never a gate; `crit run ... serve --check
@@ -428,7 +431,9 @@ crit-eval 0.8.1 kept `crit-eval-v0.8.1` (no release kept `crit-eval-v0.8.0`); th
 `crit-eval-v0.8.2`, which crit-eval 0.8.2 kept; the changes since ran under `crit-eval-v0.8.3` and then
 `crit-eval-v0.9.0`, which starts a new series (every request built from its case's one definition, so the concurrency
 part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`);
-the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept.
+the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept; the changes since
+ran under `crit-eval-v0.10.0`, which starts a new series (exactness is a setting of its own, strict by default, and
+judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 kept.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)
@@ -442,7 +447,7 @@ major version.
 ## Results and status
 
 `--only speed`, `--only quality` and repeated `--only` options help during development;
-exactness needs speed output (`--only speed --only exactness`); `--only history` repeats its
+the speculative match needs speed output (`--only speed --only speculative_match`); `--only history` repeats its
 two requests around whatever else runs. `--warmups` and
 `--repetitions` override the protocol defaults; report them when comparing. Read coverage
 with each score:
@@ -455,11 +460,12 @@ with each score:
   perplexity ratio is reported) and its served positions (`SET/served`), with `quality.buckets` by position and `quality.honesty`; it
   is unmeasured until `crit eval
   reference` has stored the reference scores in the data directory.
-- Exactness covers measured speed cases and is a gate only with `--exactness required`. A drop
+- The speculative match covers measured speed cases and is a gate only with `--speculative-match required`. A drop
   in plain-greedy equality against `--baseline` (status notes it) and any difference between
   repeated identical requests are bugs until a root cause is shown ([AGENTS.md](https://github.com/crit-labs/crit/blob/main/AGENTS.md)),
-  except, in quality mode `speed`, a difference that parts at a near-tie ([forks](MEASUREMENTS.md#forks-in-quality-mode-speed)).
-  `requirements` records the drift budget and exactness mode used.
+  except, in the exactness setting `relaxed`, a difference that parts at a near-tie ([forks](MEASUREMENTS.md#forks-in-the-relaxed-setting)).
+  `requirements` records the drift budget, the quality mode, the exactness setting and the speculative match used;
+  results of different settings do not compare.
 - A result names what it measured and with what: `crit_eval_version`, `model` (its name, the Hugging
   Face repository and revision when the path shows them, format, architectures and quantization;
   `model_sha256` is its identity) and `reference` (the reference version, transformers, torch and
@@ -531,8 +537,8 @@ crit eval workbench profile FOLDER [--python PY] [--ncu NCU]
   largest error relative to the reference's largest value within the tolerance, the same bits on two more calls
   (atomics, races and reads past a buffer fail it), and with `column_invariant` each column computed alone equal bit
   for bit to the same column in the multi-column call, the property greedy speculation needs. A kernel declared
-  `"repeatable": false` in kernel.json (atomics, or a split the workload chooses, for an engine in quality mode
-  `speed`, where near-tie output differences pass) has its repeats judged against the reference within the
+  `"repeatable": false` in kernel.json (atomics, or a split the workload chooses, for an engine in the exactness
+  setting `relaxed`, where near-tie output differences pass) has its repeats judged against the reference within the
   tolerance instead of bit for bit (`repeat_relative_error`). Result: FOLDER/check.json;
   the command fails when any row does.
 - **bench** times `candidate()` and `yardstick()` with CUDA events after a quarter second of warm-up, cycling through
@@ -558,7 +564,20 @@ in it. The driver takes its phase marks on the tracer's own clock (CUPTI's), sin
 against it by tens of milliseconds over a trace under WSL, enough to put one request's kernels into the
 next one's phase. It needs Linux (WSL works) and a CUDA toolkit with CUPTI; `--case` limits the cases. Per phase (prefill, decode) it reports wall, kernel and GPU
 idle time, then kernels ranked by total time with calls, average duration and launch width,
-flagging launches with fewer blocks than SMs, plus each case's heaviest kernels. When `info()` declares `kernel_work`, matching kernels also show achieved
+flagging launches with fewer blocks than SMs, plus each case's heaviest kernels. The decode also reports its
+launches a round (`per_round`, per case and over the cases; a round is a target pass after prefill, from the
+`rounds` `generate()` returns: a decode step, or a speculative round with its draft steps): all of them, the
+framework's own operations among them (torch's element-wise, copy, reduction and indexing kernels, `at::native::`,
+which an engine launches where it computes a step as a chain of tensor operations rather than in a kernel of its
+own) and each term's. A kernel in a captured graph costs about a microsecond however little it does, so at a few
+hundred tokens a second the count is a cost of its own, and a number to watch between two builds of an engine. The printed line (an illustration, not a measurement):
+
+```text
+decode: 5210.4 ms wall over 6 cases, 4873.0 ms in 1375430 kernel launches, GPU idle 337.4 ms (6%)
+  2,807 launches a round over 490 rounds, 1,094 of them the framework's own operations (element-wise, copies, indexing); by term: other 1,812, matmul 817, attention 96, recurrent 61, draft 21
+```
+
+When `info()` declares `kernel_work`, matching kernels also show achieved
 TFLOPS and GB/s against the `--device` ceilings:
 
 ```python

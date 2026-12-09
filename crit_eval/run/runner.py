@@ -32,21 +32,21 @@ from .long_context import (compare_lower, context_requirement, run_context, run_
 from .quality_checks import (merge_honesty, merge_quality, qualification_lines, qualify, quality_spec,
                              quality_thresholds, reference_origin, run_attribution, run_honesty, run_quality,
                              stored_allowance, stored_qualification, stored_spread)
-from .speed import (drafts, run_exactness, run_heldout, run_sampled_speed, run_sampling_check, run_speed,
+from .speed import (drafts, run_heldout, run_sampled_speed, run_sampling_check, run_speculative_match, run_speed,
                     run_wider_draft, speed_summary)
-from .stages import (choose, creep, exactness_cases, memory_fit, observations, price, quality_rows, quality_sets,
-                     short_cases, shortest_case, stage_requests, staged_settings, with_quality, with_speed)
+from .stages import (choose, creep, memory_fit, observations, price, quality_rows, quality_sets, short_cases,
+                     shortest_case, speculative_match_cases, stage_requests, staged_settings, with_quality, with_speed)
 from .estimate import duration, rates
 from .timing import Disturbed, decode_text
 
-EXACTNESS_MODES = ("reported", "required")
+SPECULATIVE_MATCH = fixed.SPECULATIVE_MATCH   # must speculative greedy output equal plain greedy?
 
 
 # The device memory a run leaves free when its caller gives none: crit Core's (crit_eval.VRAM_HEADROOM_GIB), as
 # crit eval run's own default is.
 VRAM_HEADROOM_BYTES = round(VRAM_HEADROOM_GIB * GIB)
 
-PARTS = ("speed", "quality", "exactness", "context", "heldout", "history", "followup", "concurrency")
+PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency")
 
 
 class PartTimes:
@@ -98,7 +98,8 @@ def package_spec(config, model, log=print):
 
 def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         repetitions=None, label=None, log=print, bandwidth_gbs=None, device=None, baseline=None,
-        quality_budget=None, exactness=None, context_tokens=None, vram_headroom_bytes=None, context_reserve_bytes=None,
+        quality_budget=None, exactness=None, speculative_match=None, context_tokens=None, vram_headroom_bytes=None,
+        context_reserve_bytes=None,
         abort_disturbed=True, url=None, served_model=None, requested_context=None, context_basis=None, profile=None,
         chat_template=None, attribute_drift=False, adaptive_sampled=False, quality_mode=fixed.DEFAULT_QUALITY_MODE,
         stage=None, certify=False, budget_seconds=None, journaled=True, resume=None, identity=None, jitter_seed=None):
@@ -111,7 +112,15 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     kld_p99_max; quality_thresholds). The
     `quality` part scores the quality texts through the engine's serving paths and judges every set's prefill and
     decode by these limits against the reference scores `crit eval reference` stored under the data.
-    exactness: "reported" (default) or "required" (any difference from plain greedy fails the gate).
+    exactness (protocol exactness): the exactness setting the engine is judged in, independent of the quality mode.
+    "strict" (the default): an engine that states no levels is held to strict's (its prompt rows the bits of the same
+    token decoded): the honesty check at its tolerance, every output difference a failure; one that states levels
+    below strict fails the exactness gate. "relaxed": the honesty check bounded (quality.honesty.settings), output
+    differences that part at near-ties allowed (protocol forks). The result records it in requirements, and results
+    compare within one setting.
+    speculative_match: "reported" (default) or "required" (any difference from plain greedy fails the
+    speculative_match gate), in the relaxed setting; strict judges it required whatever is passed, and the result
+    records the mode it was judged in.
     context_tokens: the context every engine is built for (a run's kv_tokens); without it, crit-eval's max context
     for the model on the device, with vram_headroom_bytes (default crit Core's, VRAM_HEADROOM_BYTES) left free,
     capped at requested_context (the user's wanted context); context_basis: the run's record of how its kv_tokens came
@@ -134,9 +143,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     quality_mode (protocol quality.modes): how much output drift from the checkpoint the engine may trade for speed,
     never how the checkpoint is stored; both modes judge against the same reference scores (the checkpoint's stored
     weights, exact activations). \"speed\" (the default) judges by its own budget (protocol
-    quality.mode_thresholds), output differences that part at near-ties allowed (protocol forks) and the honesty
-    check bounded (quality.honesty.modes); "preserve" by the protocol's thresholds. The result records it in
-    requirements and its status prices prefill against the arithmetic that mode admits.
+    quality.mode_thresholds), "preserve" by the protocol's thresholds; the mode sets the budget and the arithmetic
+    prefill is priced against, never the exactness. The result records it in requirements.
     stage: a run without a profile measures in stages (protocol stages): None goes as far as budget_seconds (default
     the protocol's) allows at the engine's measured rates, 1, 2 or 3 at most that far, "full" every part at the
     protocol's repetitions as before stages (warmups and repetitions apply to it alone). certify: the candidate that
@@ -157,9 +165,17 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         raise SystemExit(f"quality mode must be one of {', '.join(fixed.QUALITY_MODES)}")
     protocol = load_json(EVAL_DIR / "protocol.json")
     thresholds = quality_thresholds(protocol, quality_budget, mode=quality_mode)
-    exactness = exactness or protocol["exactness"].get("default", "required")
-    if exactness not in EXACTNESS_MODES:
-        raise SystemExit(f"exactness must be one of {', '.join(EXACTNESS_MODES)}")
+    exactness = exactness or fixed.DEFAULT_EXACTNESS
+    if exactness in SPECULATIVE_MATCH:
+        raise SystemExit(f"exactness {exactness} is the speculative check, now speculative_match; exactness is the "
+                         f"setting, one of {', '.join(fixed.EXACTNESS_SETTINGS)}")
+    if exactness not in fixed.EXACTNESS_SETTINGS:
+        raise SystemExit(f"exactness must be one of {', '.join(fixed.EXACTNESS_SETTINGS)}")
+    if speculative_match is not None and speculative_match not in SPECULATIVE_MATCH:
+        raise SystemExit(f"speculative_match must be one of {', '.join(SPECULATIVE_MATCH)}")
+    # strict judges it required whatever the run chose; relaxed keeps the run's choice (protocol speculative_match)
+    speculative_match = fixed.judged_speculative_match(
+        exactness, speculative_match or protocol["speculative_match"]["default"])
     prepared = load_json(Path(data) / PREPARED)
     check_prepared(prepared, protocol, data)
     # Speed cases the model cannot run (prepare's speed_unmeasurable): prefill is scored over the prefill cases left
@@ -253,7 +269,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
                                            "device_set") if k in device}
                    if device else None,
         "bandwidth_gbs": bandwidth_gbs,
-        "requirements": {"quality_budget": thresholds, "exactness": exactness, "quality_mode": quality_mode},
+        "requirements": {"quality_budget": thresholds, "exactness": exactness, "speculative_match": speculative_match,
+                         "quality_mode": quality_mode},
         "stages": None,
         "context": requirement,
         # The model's arithmetic per token and weight bytes (crit_eval.limits.ceiling), which the floors are priced on.
@@ -304,7 +321,7 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
             times = PartTimes() if written is not None else times   # the round's clock starts with its journal
             try:
                 return _measure(result, module, model, config or {}, prepared, protocol, parts, warmups, repetitions,
-                                log, continuations, required, settings, exactness, disturbed, bandwidth_gbs,
+                                log, continuations, required, settings, speculative_match, disturbed, bandwidth_gbs,
                                 device, ceiling, baseline, out, reference_scores, sampled_repetitions, times,
                                 reference_spread, attribute_drift, adaptive_sampled, staged, reference_allowance,
                                 reference_qualification,
@@ -410,7 +427,7 @@ def _stopped(result, times, out, written, reason, detail):
 
 
 def _measure(result, module, model, config, prepared, protocol, parts, warmups, repetitions, log, continuations,
-             required, settings, exactness, disturbed, bandwidth_gbs, device, ceiling, baseline,
+             required, settings, speculative_match, disturbed, bandwidth_gbs, device, ceiling, baseline,
              out, reference_scores=None, sampled_repetitions=None, times=None, reference_spread=None,
              attribute_drift=False, adaptive_sampled=False, staged=None, reference_allowance=None,
              reference_qualification=None, quality_terms=None):
@@ -484,11 +501,11 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                     own = None
                 result["concurrency"] = run_concurrency(engine, info, prepared, protocol, result, required, log, fits,
                                                         ceiling_inputs,
-                                                        forks=headroom.quality_mode(result) == "speed", draft_bytes=own)
+                                                        forks=status.forks_allowed(result), draft_bytes=own)
     try:
         if staged is not None:
             plan = _staged(result, engine, info, module, prepared, protocol, parts, log, continuations, required,
-                           settings, exactness, disturbed, reference_scores, reference_spread,
+                           settings, speculative_match, disturbed, reference_scores, reference_spread,
                            memory, times, baseline, staged, concurrency, counters, reference_allowance)
         else:
             fresh = None
@@ -528,7 +545,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                                                 continuations, disturbed, after_first=log_estimate)
                 if info.get("served") and not info.get("speculative") and drafts(result["speed"]):
                     # A server that publishes no engine facts but decodes more than a token per target pass speculates:
-                    # its exactness is unmeasured, not taken for a plain engine's.
+                    # its speculative match is unmeasured, not taken for a plain engine's.
                     info.update(speculative=True, speculative_source="telemetry")
                     log("engine: speculative (its telemetry reports more than one token per target pass)")
                 checked = {}
@@ -549,14 +566,16 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                 with times.part("quality"):
                     result["quality"] = run_quality(engine, info, prepared, protocol, log, reference_scores,
                                                     result["requirements"]["quality_budget"], reference_spread,
-                                                    mode=headroom.quality_mode(result), allowance=reference_allowance)
+                                                    mode=headroom.quality_mode(result), exactness=status.setting_of(result),
+                                                    allowance=reference_allowance)
                 stopped = result["quality"].get("stopped_early")
                 if stopped:
                     # protocol quality.fail_fast: nothing after quality can pass a run this far over the budget.
                     result["stopped_early"] = {"after": "quality", "reason": stopped,
-                                               "skipped": [part for part in ("context", "exactness", "followup_again",
+                                               "skipped": [part for part in ("context", "speculative_match", "followup_again",
                                                                              "history_again")]}
-                    log(f"stopped early: {stopped}; the long-context curve, exactness and the repeated requests are skipped")
+                    log(f"stopped early: {stopped}; the long-context curve, the speculative match and the repeated "
+                        "requests are skipped")
             if "context" in parts and required and not stopped:
                 scored = (result.get("quality") or {}).get("status") == "scored"
                 with times.part("context"):
@@ -568,7 +587,8 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                         if long_reply.get("reply"):
                             more = run_honesty(engine, info, prepared, protocol, log, {}, texts=False,
                                                extra=[(f"curve@{long_reply['point']}", long_reply["prompt_ids"],
-                                                       long_reply["reply"])], mode=headroom.quality_mode(result))
+                                                       long_reply["reply"])],
+                                               exactness=status.setting_of(result))
                             result["quality"] = merge_honesty(result["quality"], more)
                         else:
                             result["quality"]["honesty"]["long_reply"] = {"status": "unmeasured", **long_reply}
@@ -583,21 +603,21 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                 with times.part("retrieval"):
                     result["context"]["retrieval"] = run_retrieval(engine, info, prepared, settings, required, log,
                                                                    asked)
-            if "exactness" in parts and "speed" in result and plain_on_engine(engine, info) and not stopped:
+            if "speculative_match" in parts and "speed" in result and plain_on_engine(engine, info) and not stopped:
                 # The engine decodes plain greedy itself: no second engine to load.
-                with times.part("exactness"):
-                    result["exactness"] = run_exactness(module, model, config, prepared, result["speed"], log,
-                                                        exactness, engine=engine, info=info)
+                with times.part("speculative_match"):
+                    result["speculative_match"] = run_speculative_match(module, model, config, prepared, result["speed"], log,
+                                                        speculative_match, engine=engine, info=info)
             if result.get("followup", {}).get("status") == "measured" and not stopped:
                 with times.part("followup_again"):
                     again = run_followup(engine, info, prepared, protocol, lambda message: log("again: " + message))
                 result["followup"]["again"] = compare_followup(result["followup"], again)
             if fresh is not None and not stopped:
-                served = [part for part in ("followup", "speed", "heldout", "quality", "context", "exactness") if part in result
+                served = [part for part in ("followup", "speed", "heldout", "quality", "context", "speculative_match") if part in result
                           and (part != "followup" or result["followup"].get("status") == "measured")
                           and (part != "context" or "points" in result["context"])
                           and (part != "quality" or result["quality"].get("sets"))
-                          and (part != "exactness" or result["exactness"].get("engine") == "shared")]
+                          and (part != "speculative_match" or result["speculative_match"].get("engine") == "shared")]
                 with times.part("history_again"):
                     repeated = history_outputs(engine, cases)
                 result["history"] = compare_history(fresh, repeated, served)
@@ -605,7 +625,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                 for case_id, row in result["history"]["cases"].items():
                     log(f"history {case_id}: " + (f"identical after {between}" if row["identical"] else
                                                   f"differs at token {row['first_difference']} after {between}"))
-            if headroom.quality_mode(result) == "speed" and not stopped:
+            if status.forks_allowed(result) and not stopped:
                 # protocol forks: each recorded output difference judged on this engine before it closes
                 with times.part("forks"):
                     judge_forks(result, engine, prepared, protocol, log)
@@ -654,6 +674,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                     module, model, config, prepared, protocol, log, reference_scores,
                     result["requirements"]["quality_budget"], reference_spread, result["quality"],
                     info.get("exact_variants"), required, mode=headroom.quality_mode(result),
+                    exactness=status.setting_of(result),
                     allowance=reference_allowance, qualification=reference_qualification)
     wider = info.get("wider_draft")
     if (wider and "speed" in result and info.get("speculative") and not info.get("served")
@@ -661,18 +682,18 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
         with times.part("wider_draft"):
             result["speed"]["wider_draft"] = run_wider_draft(module, model, config, prepared, result["speed"], wider,
                                                              log, required)
-    if "exactness" in parts and "speed" in result and info.get("speculative") and "exactness" not in result \
+    if "speculative_match" in parts and "speed" in result and info.get("speculative") and "speculative_match" not in result \
             and not result.get("stopped_early"):
         if info.get("served"):
             # Another engine opened for a server would be the same speculative one: comparing it with itself proves
             # nothing.
             reason = "the served package declares no plain decoding (chat-plain-v1)"
-            log(f"exactness: unmeasured ({reason})")
-            result["exactness"] = {"mode": exactness, "status": "unmeasured", "reason": reason, "cases": {}}
+            log(f"speculative_match: unmeasured ({reason})")
+            result["speculative_match"] = {"mode": speculative_match, "status": "unmeasured", "reason": reason, "cases": {}}
         else:
-            with times.part("exactness"):
-                result["exactness"] = run_exactness(module, model, config, prepared, result["speed"], log,
-                                                    exactness, context_tokens=required)
+            with times.part("speculative_match"):
+                result["speculative_match"] = run_speculative_match(module, model, config, prepared, result["speed"], log,
+                                                    speculative_match, context_tokens=required)
     if lower is not None and "speed" in lower:
         first = compare_lower(result["speed"], lower["speed"], lower["context"], settings)
         again = lower.get("required_again")
@@ -697,8 +718,8 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
         result["context"]["lower"] = lower
     if "speed" in result:
         if info.get("speculative"):
-            step_ms = result.get("exactness", {}).get("step_ms")
-            steps = result.get("exactness", {}).get("steps_ms")
+            step_ms = result.get("speculative_match", {}).get("step_ms")
+            steps = result.get("speculative_match", {}).get("steps_ms")
         else:
             measured = {cid: c for cid, c in result["speed"]["cases"].items() if c["status"] == "measured"}
             step_ms = headroom.step_ms_from([s for c in measured.values() for s in c["samples"] if not s["warmup"]])
@@ -802,7 +823,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
     return result
 
 
-def _staged(result, engine, info, module, prepared, protocol, parts, log, continuations, required, settings, exactness,
+def _staged(result, engine, info, module, prepared, protocol, parts, log, continuations, required, settings, speculative_match,
             disturbed, reference_scores, reference_spread, memory, times, baseline, staged,
             concurrency, counters, reference_allowance=None):
     """The parts of a staged run on its engine (protocol stages): stage 1, then the highest stage that fits the
@@ -831,7 +852,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
     if required:
         result["context"]["fit"] = memory_fit(memory.get("after_load"), info, required)
     sampled = "speed" in parts and hasattr(engine, "generate_sampled")
-    shared = "exactness" in parts and "speed" in parts and plain_on_engine(engine, info)
+    shared = "speculative_match" in parts and "speed" in parts and plain_on_engine(engine, info)
     # The held-out prompts run in stage 1, so a candidate's first staged Eval measures them and a later candidate's
     # generality gate has a baseline that did (protocol stages 1).
     heldout = "heldout" in parts
@@ -937,6 +958,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
                 result["quality"] = run_quality(engine, info, with_quality(prepared, first), protocol, log,
                                                 reference_scores, result["requirements"]["quality_budget"],
                                                 reference_spread, mode=headroom.quality_mode(result),
+                                                exactness=status.setting_of(result),
                                                 allowance=reference_allowance)
             if result["quality"].get("status") == "scored":
                 result["quality"]["skipped"].update({**over, **{name: "a stage 2 set" for name in later}})
@@ -1002,7 +1024,8 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
             with times.part("quality"):
                 more = run_quality(engine, info, with_quality(prepared, later), protocol, log, reference_scores,
                                    result["requirements"]["quality_budget"], reference_spread,
-                                   mode=headroom.quality_mode(result), allowance=reference_allowance)
+                                   mode=headroom.quality_mode(result), exactness=status.setting_of(result),
+                                   allowance=reference_allowance)
             result["quality"] = merge_quality(result["quality"], more)
             stopped = result["quality"].get("stopped_early")
         curve_seconds = (cost(2, "context") or 0.0) + (cost("certify", "context") or 0.0) if found else None
@@ -1017,7 +1040,8 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
                     if long_reply.get("reply"):
                         more = run_honesty(engine, info, prepared, protocol, log, {}, texts=False,
                                            extra=[(f"curve@{long_reply['point']}", long_reply["prompt_ids"],
-                                                   long_reply["reply"])], mode=headroom.quality_mode(result))
+                                                   long_reply["reply"])],
+                                               exactness=status.setting_of(result))
                         result["quality"] = merge_honesty(result["quality"], more)
                     else:
                         result["quality"]["honesty"]["long_reply"] = {"status": "unmeasured", **long_reply}
@@ -1031,33 +1055,33 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
     elif "followup" in parts:
         result["followup"] = not_run(2)
     if stage >= 3 and not stopped:
-        if shared and "speed" in result and fits("exactness", cost(3, "exactness")):
-            with times.part("exactness"):
-                result["exactness"] = run_exactness(module, None, {}, with_speed(prepared, exactness_cases(
-                    prepared, info, rule)), result["speed"], log, exactness, engine=engine, info=info)
+        if shared and "speed" in result and fits("speculative_match", cost(3, "speculative_match")):
+            with times.part("speculative_match"):
+                result["speculative_match"] = run_speculative_match(module, None, {}, with_speed(prepared, speculative_match_cases(
+                    prepared, info, rule)), result["speed"], log, speculative_match, engine=engine, info=info)
         if (result.get("followup") or {}).get("status") == "measured" and fits("followup_again",
                                                                              cost(3, "followup_again")):
             with times.part("followup_again"):
                 again = run_followup(engine, info, prepared, protocol, lambda message: log("again: " + message))
             result["followup"]["again"] = compare_followup(result["followup"], again)
-    if info.get("speculative") and "exactness" in parts and "exactness" not in result and (stage < 3 or info.get("served")):
-        result["exactness"] = {"mode": exactness, "status": "unmeasured", "cases": {},
+    if info.get("speculative") and "speculative_match" in parts and "speculative_match" not in result and (stage < 3 or info.get("served")):
+        result["speculative_match"] = {"mode": speculative_match, "status": "unmeasured", "cases": {},
                                "reason": not_run(3)["reason"] if stage < 3 else
                                "the served package declares no plain decoding (chat-plain-v1)"}
     if fresh is not None:
-        between = [part for part in ("followup", "speed", "heldout", "quality", "context", "exactness")
+        between = [part for part in ("followup", "speed", "heldout", "quality", "context", "speculative_match")
                    if (result.get(part) or {}).get("status", "measured") not in ("skipped", "unmeasured", "missing")
                    and part in result
                    and (part != "context" or "points" in result["context"])
                    and (part != "quality" or result["quality"].get("sets"))
-                   and (part != "exactness" or result["exactness"].get("engine") == "shared")]
+                   and (part != "speculative_match" or result["speculative_match"].get("engine") == "shared")]
         with times.part("history_again"):
             repeated = history_outputs(engine, cases)
         result["history"] = compare_history(fresh, repeated, between)
         for case_id, row in result["history"]["cases"].items():
             log(f"history {case_id}: " + (f"identical after {', '.join(between) or 'nothing else'}" if row["identical"]
                                           else f"differs at token {row['first_difference']}"))
-    if headroom.quality_mode(result) == "speed" and not stopped:
+    if status.forks_allowed(result) and not stopped:
         # protocol forks: each recorded output difference judged on this engine before it closes
         with times.part("forks"):
             judge_forks(result, engine, prepared, protocol, log)

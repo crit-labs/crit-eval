@@ -11,7 +11,7 @@ growing with the context). Each fit minimizes the squared relative errors with n
 coefficients than distinct lengths observed, so a single prompt length gives a per-token rate alone. A request of n
 prompt and m output tokens is then expected to take prefill(n) + (m - 1) * step(n + m); a quality score request
 also returns a row per scored position, the server's own work no reply shows (SCORE_ROW_SECONDS each), and the
-exactness check decodes one token per target pass (step times the tokens per round the speed cases measured).
+speculative_match check decodes one token per target pass (step times the tokens per round the speed cases measured).
 
 Left out: a speed case's third repetition (only when its first two disagree, which a quiet engine's rarely do), the
 warmups a case's drift adds before its first repetition (protocol speed.steady_state),
@@ -32,7 +32,7 @@ SCORE_ROW_SECONDS = 3.5e-4
 # timing parts each runner part (crit_eval.run.runner PARTS) runs. A staged run (crit_eval.run.stages) runs stage 1's
 # history, speed, held-out prompts and quality first, then each later stage's parts.
 ORDER = ("lower_context", "load", "history", "followup", "speed", "sampled_speed", "sampling_check", "heldout",
-         "quality", "context", "retrieval", "exactness", "followup_again", "history_again", "forks", "concurrency")
+         "quality", "context", "retrieval", "speculative_match", "followup_again", "history_again", "forks", "concurrency")
 RUNS = {"speed": ("speed", "sampled_speed", "sampling_check"), "context": ("lower_context", "context", "retrieval"),
         "history": ("history", "history_again"), "followup": ("followup", "followup_again")}
 
@@ -160,7 +160,7 @@ def requests(prepared, protocol, parts, required, settings=None, info=None, warm
     timing parts: RUNS) or timing parts; skip: timing parts that will not run (lower_context for a server crit-eval did
     not start, sampled_speed for an engine that cannot sample, quality without reference scores). settings: the run's
     protocol context settings (profiles included); info: engine.info() (max_context, speculative, plain, served),
-    without which the engine holds the required context and checks exactness on itself. warmups, repetitions and
+    without which the engine holds the required context and checks speculative_match on itself. warmups, repetitions and
     sampled_repetitions as crit_eval.run.runner.run takes them; pinned: the speed cases replay a pinned continuation."""
     settings = settings if settings is not None else protocol["context"]
     names = {name for part in parts for name in RUNS.get(part, (part,))} - set(skip)
@@ -191,9 +191,9 @@ def requests(prepared, protocol, parts, required, settings=None, info=None, warm
         if prepared.get("sampling") is not None and "sampled_speed" in names:
             add("sampled_speed", _speed(prepared, held, sampled))
             add("sampling_check", _speed(prepared, held, 1))
-        if "exactness" in names and (info is None or info.get("speculative")) and (
+        if "speculative_match" in names and (info is None or info.get("speculative")) and (
                 info is None or info.get("plain") or not info.get("served")):
-            add("exactness", _speed(prepared, held, 1), plain=True)
+            add("speculative_match", _speed(prepared, held, 1), plain=True)
     heldout = prepared.get("heldout") or []
     add("heldout", [(len(p["prompt_ids"]), p["output_tokens"]) for p in heldout
                     if len(p["prompt_ids"]) + p["output_tokens"] <= held
@@ -228,16 +228,16 @@ def estimate(prepared, protocol, parts, required, observations, settings=None, i
     before the observations hold a prefill and a decode. observations: the engine's RequestDeadline (chat.ChatEngine
     deadline) or {"prefills": [(prompt tokens, seconds)], "decodes": [(context tokens, seconds per token)]}.
     load_seconds: how long the engine took to open, counted for the load part and again for each engine opened
-    besides (the lower context's, a separate exactness engine's); tokens_per_round: what the speculative decode
-    measured, for the exactness check's plain decode (one token per pass); measured: timing parts that already ran
+    besides (the lower context's, a separate speculative_match engine's); tokens_per_round: what the speculative decode
+    measured, for the speculative_match check's plain decode (one token per pass); measured: timing parts that already ran
     (PartTimes.parts), which count as they took."""
     found = rates(observations)
     if found is None:
         return None
     measured, planned = dict(measured or {}), requests(prepared, protocol, parts, required, settings, info, warmups,
                                                        repetitions, sampled_repetitions, pinned, skip)
-    separate = info is not None and not info.get("plain")   # exactness opens a second engine
-    loads = {"load": load_seconds is not None, "lower_context": True, "exactness": separate}
+    separate = info is not None and not info.get("plain")   # speculative_match opens a second engine
+    loads = {"load": load_seconds is not None, "lower_context": True, "speculative_match": separate}
     out = {}
     for name in ORDER:
         if name in measured:

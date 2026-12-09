@@ -266,7 +266,7 @@ def qualification_lines(quality):
 
 
 def run_quality(engine, info, prepared, protocol, log, reference, thresholds, spread=None, *, mode, honesty=True,
-                allowance=None):
+                allowance=None, exactness=fixed.DEFAULT_EXACTNESS):
     """protocol quality: every quality text scored by the engine through its serving paths (an engine's score(prompt,
     continuation, top_k): an engine behind crit serve, crit_eval.run.chat) and judged against the reference's stored
     scores of the same text (reference: crit_eval.quality.fixed.load, None when the data has none). Each set is judged on
@@ -278,8 +278,9 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
     the scoring, and the result says so (stopped_early). spread: the reference's own spread per set and path
     (fixed.load_spread), which raises a set's limits where it exceeds the budget (set_limits). allowance: what the
     checkpoint's own declared activation format costs (stored_allowance), which raises a set's limits to its factor
-    times that, before the spread; a missing one is recorded as such (the result's allowance). mode: the quality mode,
-    for the honesty check's bound. honesty False: the sets alone, no honesty check (the gate pre-check runs its own)."""
+    times that, before the spread; a missing one is recorded as such (the result's allowance). mode: the quality mode.
+    exactness: the run's exactness setting, for the honesty check's bound. honesty False: the sets alone, no honesty
+    check (the gate pre-check runs its own)."""
     rule = protocol["quality"]
     # A served engine scores through the paths it serves with; an in-process adapter's score() is development evidence:
     # reported, never a gate result (protocol quality.development).
@@ -389,7 +390,7 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
     if not parts:
         return {**out, "status": "skipped", "skipped": skipped,
                 "reason": f"no quality text fits the engine's {info['max_context']:,}-token context"}
-    honesty = (run_honesty(engine, info, prepared, protocol, log, skipped, mode=mode) if honesty else
+    honesty = (run_honesty(engine, info, prepared, protocol, log, skipped, exactness=exactness) if honesty else
                {"passed": None, "reason": "not checked with the sets"})
     passed = all(s["passed"] for s in sets.values()) and honesty["passed"] is not False
     timing = {"scores": _phase_timing(timings), "metrics_seconds": judged, "texts": timings,
@@ -400,13 +401,14 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
 
 
 def run_attribution(module, model, config, prepared, protocol, log, reference, thresholds, spread, quality, variants,
-                    context_tokens=None, *, mode, allowance=None, qualification=None):
+                    context_tokens=None, *, mode, allowance=None, qualification=None,
+                    exactness=fixed.DEFAULT_EXACTNESS):
     """protocol quality.attribution: the quality texts scored again on an engine opened with each of the adapter's
     exact_variants ({name: config overrides that switch one matrix group or arithmetic choice back to exact}, or
     {name: {"config": overrides, "description": text}}), one engine at a time; per variant and set, the budget it
     uses and the share of the full engine's that the variant's exactness takes away. Shares need not add up: the
-    terms interact. mode and allowance: the run's quality mode and allowance, judged as the run judges it
-    (run_quality). qualification (stored_qualification): the 16-bit baseline's budget per set rides beside the full
+    terms interact. mode, allowance and exactness: the run's quality mode, allowance and exactness setting, judged as
+    the run judges it (run_quality). qualification (stored_qualification): the 16-bit baseline's budget per set rides beside the full
     engine's (baseline: baseline_budgets), reported, never judged: no variant takes away what 16 bits already spend."""
     rule = protocol["quality"].get("attribution") or {}
     if quality.get("status") != "scored":
@@ -424,7 +426,7 @@ def run_attribution(module, model, config, prepared, protocol, log, reference, t
         engine, info = open_engine(module, model, {**config, **overrides}, speculative=True, context_tokens=context_tokens)
         try:
             scored = run_quality(engine, info, prepared, protocol, lambda line: log(f"attribution {name}: {line}"),
-                                 reference, thresholds, spread, mode=mode, allowance=allowance)
+                                 reference, thresholds, spread, mode=mode, allowance=allowance, exactness=exactness)
         finally:
             engine.close()
         sets = {set_name: s["budget_used"] for set_name, s in (scored.get("sets") or {}).items()}
@@ -475,34 +477,35 @@ def asked_exactness(info):
     return dict(asked)
 
 
-def honesty_bound(rule, mode, info):
+def honesty_bound(rule, exactness, info):
     """How the honesty check judges an engine: (tolerance, mean_tolerance or None, what decided it). An engine that
     states the exactness it asks of its rows is judged by it (protocol quality.honesty.levels): exact or declared
     prompt rows beside decode rows that are row-exact or higher are the bits of the same token decoded, so the served
-    and the scored paths agree within tolerance in either quality mode; a lower level lets them round apart within
-    the levels' bound. An engine that states none is judged by its quality mode (honesty.modes)."""
+    and the scored paths agree within tolerance in either setting and quality mode; a lower level lets them round
+    apart within the levels' bound. An engine that states none is judged by the run's exactness setting
+    (honesty.settings): strict at the tolerance, relaxed within its bound. The quality mode does not decide it."""
     levels, asked = rule.get("levels"), asked_exactness(info)
     if levels and asked:
         same = asked["prompt"] in levels["exact"] and asked["decode"] in levels["decode"]
         bound = {} if same else levels["bound"]
         return bound.get("tolerance", rule["tolerance"]), bound.get("mean_tolerance"), {"exactness": asked}
-    bound = (rule.get("modes") or {}).get(mode) or {}
-    return bound.get("tolerance", rule["tolerance"]), bound.get("mean_tolerance"), {"quality_mode": mode}
+    bound = (rule.get("settings") or {}).get(exactness) or {}
+    return bound.get("tolerance", rule["tolerance"]), bound.get("mean_tolerance"), {"setting": exactness}
 
 
-def run_honesty(engine, info, prepared, protocol, log, skipped, extra=(), texts=True, *, mode):
+def run_honesty(engine, info, prepared, protocol, log, skipped, extra=(), texts=True, *, exactness):
     """protocol quality.honesty: the engine's greedy reply over the chat API to every text of the honesty sets (an
     engine's reply(prompt, max_new_tokens, top_k)), then the same reply tokens scored as the continuation: the served
     and the scored log-probabilities must agree within tolerance, top-k alternatives included, and the top-k lists
-    hold the same tokens but those within tolerance of the k-th. In a quality mode honesty.modes names (speed)
-    the two paths may round apart: its tolerance bounds each position and its mean_tolerance each reply's mean
-    difference of the reply tokens' log-probabilities. An engine that states the exactness it asks of its rows is
-    judged by that instead of the mode (honesty_bound; the verdict's judged_by says which decided). extra: (id, prompt
+    hold the same tokens but those within tolerance of the k-th. In an exactness setting honesty.settings names
+    (relaxed) the two paths may round apart: its tolerance bounds each position and its mean_tolerance each reply's
+    mean difference of the reply tokens' log-probabilities. An engine that states the exactness it asks of its rows is
+    judged by that instead of the setting (honesty_bound; the verdict's judged_by says which decided). extra: (id, prompt
     ids, served reply) of replies already served
     with their log-probabilities (the long-context curve's first point), judged the same way, their tokens scored once;
     texts False judges only those."""
     rule, top_k = protocol["quality"]["honesty"], protocol["quality"]["top_k"]
-    tolerance, mean_tolerance, judged_by = honesty_bound(rule, mode, info)
+    tolerance, mean_tolerance, judged_by = honesty_bound(rule, exactness, info)
     if not callable(getattr(engine, "reply", None)):
         return {"passed": None, "reason": "the engine replies over no chat API", "tolerance": tolerance,
                 "judged_by": judged_by}
