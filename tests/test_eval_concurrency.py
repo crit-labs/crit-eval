@@ -34,7 +34,7 @@ def run_levels_for_status():
                 "drafted_ceiling": {"ceiling_tps": drafted, "basis": "the run's tokens per round, width + 1 columns per row"},
                 "fraction_of_drafted": aggregate / drafted, "drafted_missing": None,
                 "consistency": {"fraction": 1.0, "compared": 2, "matched": 2, "differences": {}}, "errors": []}
-    return {"requirements": {"exactness": "reported", "quality_mode": "speed"},
+    return {"requirements": {"exactness": "relaxed", "speculative_match": "reported", "quality_mode": "speed"},
             "context": {"tokens": None, "reason": "not given", "missing": []}, "engine": {"speculative": True},
             "concurrency": {"status": "measured", "max_concurrent_requests": 6, "requests_per_client": 4,
                             "output_tokens": 128, "ceiling_basis": "one token per row per step", "skipped": {},

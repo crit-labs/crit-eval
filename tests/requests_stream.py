@@ -116,6 +116,7 @@ def served_stream():
     server.requests, server.headers, server.models = [], [], ["fake"]
     server.usage, server.streams_usage, server.logprobs = {}, True, {}
     server.stream_logprobs, server.one_piece, server.stream_error, server.telemetry = False, False, None, None
+    server.refuse_logprobs = False
     server.real_usage, server.scores, server.score_offset, server.scored = True, True, 0.0, []
     server.card, server.packed = {}, None
     threading.Thread(target=server.serve_forever, daemon=True).start()

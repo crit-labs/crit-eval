@@ -63,7 +63,7 @@ class MockEngine:
                 # Optional: replay(prompt, continuation, on_tokens) decodes a pinned continuation.
                 "replay": bool(self.config.get("replay", True)),
                 # Optional: generate_plain(prompt, max_new_tokens, on_tokens) decodes plain greedy on this
-                # speculative engine, so the exactness check opens no second engine.
+                # speculative engine, so the speculative match check opens no second engine.
                 "plain": bool(self.config.get("plain", True)) and self.config["draft_tokens"] > 0}
 
     def _rounds(self, tokens, on_tokens, plain=False):

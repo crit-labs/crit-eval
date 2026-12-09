@@ -23,6 +23,13 @@ STORE = "reference"
 # engine and run states.
 # The mode a run judges in when it names none: Core's too.
 from crit_plugins.exactness import DEFAULT_QUALITY_MODE, QUALITY_MODES   # noqa: E402 - Core's, in every crit-core it takes
+# The exactness settings a run judges in (protocol exactness), independent of the quality mode: strict, an engine's
+# prompt rows the bits of the same token decoded, every serving check without a tolerance; relaxed, the levels' floor,
+# the honesty check bounded and output forks at near-ties allowed. Core's (crit_plugins.exactness, from the crit-core
+# that carries the setting), which every engine's facts and every run state; strict where a run names none.
+from crit_plugins.exactness import DEFAULT_EXACTNESS, EXACTNESS_SETTINGS   # noqa: E402 - Core's
+# Whether a speculative engine's greedy output must equal plain greedy (protocol speculative_match).
+SPECULATIVE_MATCH = ("reported", "required")
 
 
 def mode_of(requirements):
@@ -198,3 +205,32 @@ def load(data, expected, store=STORE):
         out[text_id] = [{"logprob": target[i], "top_ids": list(ids[i * k:(i + 1) * k]),
                          "top_logprobs": list(values[i * k:(i + 1) * k])} for i in range(count)]
     return out
+
+
+def exactness_of(requirements):
+    """The exactness setting a result was judged in (requirements.exactness: strict or relaxed). A result from before
+    the setting (protocol crit-eval-v0.9.x) recorded the speculative check under that key and judged forks and the
+    honesty check by its quality mode: it reads as relaxed in speed and strict in preserve, the rules it was judged by."""
+    requirements = requirements or {}
+    if requirements.get("exactness") in EXACTNESS_SETTINGS:
+        return requirements["exactness"]
+    return "relaxed" if requirements.get("quality_mode") == "speed" else "strict"
+
+
+def judged_speculative_match(exactness, chosen=None):
+    """The speculative match a run judges in (protocol speculative_match.settings): required in strict, where a
+    speculative engine's greedy output must be the engine's own plain greedy output token for token, as any other
+    served path's is; the run's choice in relaxed (reported where it chose none)."""
+    if exactness == "strict":
+        return "required"
+    return chosen or "reported"
+
+
+def speculative_match_of(requirements):
+    """Whether a result required speculative output to equal plain greedy (requirements.speculative_match: reported or
+    required); a result from before the setting recorded it as exactness."""
+    requirements = requirements or {}
+    for key in ("speculative_match", "exactness"):
+        if requirements.get(key) in SPECULATIVE_MATCH:
+            return requirements[key]
+    return "reported"

@@ -57,6 +57,39 @@ class KernelTraceTest(unittest.TestCase):
         self.assertIn("only 96 blocks for 170 SMs", text)
         self.assertIn("50% of peak", text)
 
+    def test_a_decodes_launches_a_round_with_the_frameworks_own_apart(self):
+        glue = "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul> >(int, at::native::FillFunctor<float>, std::array<char*, 1ul>)"
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [(10_000, 500_000, 340, "gemm_kernel")]                       # prefill
+            for i in range(3):                                                   # three rounds of 2 + 3 + 1 launches
+                at = 2_100_000 + i * 200_000
+                rows += [(at, at + 10_000, 400, "gemv_kernel"), (at + 20_000, at + 30_000, 400, "gemv_kernel"),
+                         (at + 40_000, at + 41_000, 1, glue), (at + 50_000, at + 51_000, 1, glue),
+                         (at + 60_000, at + 61_000, 1, glue), (at + 70_000, at + 90_000, 64, "fp8_kv::attend")]
+            write_trace(directory, 1, 0, rows)
+            marks = {"info": {"name": "toy"},
+                     "cases": [{"id": "c", "prompt_tokens": 100, "output_tokens": 6, "rounds": 3,
+                                "start": 0, "first": 2_000_000, "end": 3_000_000}]}
+            found, device = kernels.read_traces(directory, "cupti")
+            result = kernels.analyze(found, device, marks)
+            decode = result["phases"]["decode"]
+            self.assertEqual((decode["launches"], decode["framework_launches"], decode["rounds"]), (18, 9, 3))
+            self.assertEqual(decode["per_round"], {"launches": 6.0, "framework": 3.0,
+                                                   "terms": {"attention": 1.0, "matmul": 2.0, "other": 3.0}})
+            self.assertEqual(result["cases"]["c"]["decode"]["per_round"]["launches"], 6.0)
+            self.assertNotIn("per_round", result["phases"]["prefill"])
+            self.assertEqual(result["phases"]["prefill"]["framework_launches"], 0)
+            text = kernels.render({"engine": {"name": "toy"}, **result})
+            self.assertIn("6 launches a round over 3 rounds, 3 of them the framework's own operations", text)
+            self.assertIn("by term: other 3, matmul 2, attention 1", text)
+            # an engine that reports no rounds: the counts, and nothing a round
+            marks["cases"][0]["rounds"] = None
+            result = kernels.analyze(found, device, marks)
+            self.assertNotIn("per_round", result["phases"]["decode"])
+            self.assertNotIn("per_round", result["cases"]["c"]["decode"])
+            self.assertEqual(result["phases"]["decode"]["framework_launches"], 9)
+            self.assertNotIn("launches a round", kernels.render({"engine": {"name": "toy"}, **result}))
+
     def test_copies_while_no_kernel_runs_are_the_links_not_the_hosts(self):
         # A prompt whose experts cross the link layer by layer: the device waits on each layer's copies, which a
         # trace of kernels alone left as host time.

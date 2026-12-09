@@ -5,15 +5,21 @@ from pathlib import Path
 import sys
 
 # runner.PARTS, kept here so parsing imports nothing else.
-PARTS = ("speed", "quality", "exactness", "context", "heldout", "history", "followup", "concurrency")
+PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency")
 # The quality modes and the default, defined once (crit_eval.quality.fixed imports nothing outside the standard library).
-from .quality.fixed import DEFAULT_QUALITY_MODE, QUALITY_MODES  # noqa: E402
+from .quality.fixed import (DEFAULT_EXACTNESS, DEFAULT_QUALITY_MODE, EXACTNESS_SETTINGS, QUALITY_MODES,  # noqa: E402
+                            SPECULATIVE_MATCH)
 from . import RAM_HEADROOM_GIB, VRAM_HEADROOM_GIB  # noqa: E402
 QUALITY_MODE_HELP = ("how much output drift from the checkpoint the engine may trade for speed, whatever format the "
                      "checkpoint is stored in; both modes judge against the same reference (its stored weights, exact "
                      f"activations). {DEFAULT_QUALITY_MODE} (the default): a budget eight times "
-                     "preserve's that only keeps out a broken engine, output differences that part at near-ties "
-                     "allowed; preserve: a budget that keeps the output close to the checkpoint's")
+                     "preserve's that only keeps out a broken engine; preserve: a budget that keeps the output close "
+                     "to the checkpoint's. Exactness is --exactness, not the mode")
+EXACTNESS_HELP = (f"The exactness setting, independent of the quality mode. {DEFAULT_EXACTNESS} (the default): an "
+                  "engine's prompt rows keep the bits of the same token decoded, its decode rows don't depend on the "
+                  "batch, the honesty check holds them to 1e-3 nats and every output difference fails; relaxed: "
+                  "repeatable rows that may round differently (chunked prompts, lower-precision prompt operands), the "
+                  "honesty check bounded and output differences that part at near-ties allowed")
 CHAT_TEMPLATE_HELP = ("Chat template (jinja) to render the prompts with, for a model that carries none (default: the "
                       "one crit ships for the model's family); it becomes part of the model's identity")
 
@@ -78,7 +84,7 @@ def adapter_config(adapter, text, option):
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(prog="crit eval", description="Run the common crit speed, quality and speculative-exactness suite and report the engine against its ceilings")
+    parser = argparse.ArgumentParser(prog="crit eval", description="Run the common crit speed, quality and exactness suite and report the engine against its ceilings")
     subs = parser.add_subparsers(dest="command", required=True)
 
     run = subs.add_parser("run", help="Evaluate one engine (prepares the data first when missing)")
@@ -110,9 +116,11 @@ def main(argv=None):
                           'keys ppl_ratio_max, kld_mean_max, kld_p99_max')
     run.add_argument("--quality-mode", choices=QUALITY_MODES, default=DEFAULT_QUALITY_MODE,
                      help="The quality mode: " + QUALITY_MODE_HELP)
-    run.add_argument("--exactness", choices=["reported", "required"],
-                     help="reported (default): agreement with plain greedy is shown and the quality budget judges "
-                          "the output; required: any difference fails the gate")
+    run.add_argument("--exactness", choices=EXACTNESS_SETTINGS, default=DEFAULT_EXACTNESS, help=EXACTNESS_HELP)
+    run.add_argument("--speculative-match", choices=SPECULATIVE_MATCH,
+                     help="A speculative engine's greedy output against plain greedy, in the relaxed setting. "
+                          "reported (default): agreement is shown and the quality budget judges the output; required: "
+                          "any difference fails the gate. --exactness strict judges it required whatever this says")
     run.add_argument("--profile", choices=["hub"],
                      help="A protocol profile fixing what the run measures (protocol profiles). hub: crit-hub "
                           "submissions, 200,000 tokens of context, the curve at its two ends, one engine load")
@@ -178,8 +186,11 @@ def main(argv=None):
                           help="Context the engine is built for (the run's kv_tokens)")
     precheck.add_argument("--config", default="{}", help="JSON configuration overrides for the adapter")
     precheck.add_argument("--quality-mode", choices=QUALITY_MODES, default=DEFAULT_QUALITY_MODE,
-                          help=f"The run's quality mode (default {DEFAULT_QUALITY_MODE}): "
-                               "speed bounds honesty as Eval does and lets history part at near-ties; preserve does neither")
+                          help=f"The run's quality mode (default {DEFAULT_QUALITY_MODE}): the drift budget the "
+                               "quality item judges by")
+    precheck.add_argument("--exactness", choices=EXACTNESS_SETTINGS, default=DEFAULT_EXACTNESS,
+                          help="The run's exactness setting: relaxed bounds honesty as Eval does and lets history "
+                               "part at near-ties; strict does neither")
     precheck.add_argument("--quality-budget", metavar="JSON",
                           help="The run's drift limits over the mode's, as crit eval run takes them")
     precheck.add_argument("--no-drift", action="store_true",
@@ -508,7 +519,8 @@ def _command(args):
                              chat_template=read_template(args.chat_template), lower=not args.no_lower,
                              vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
                              quality_budget=(json_option(args.quality_budget, "--quality-budget")
-                                             if args.quality_budget else None), drift=not args.no_drift)
+                                             if args.quality_budget else None), drift=not args.no_drift,
+                             exactness=args.exactness)
         if args.out:
             Path(args.out).write_text(json.dumps({"items": items}, indent=1), encoding="utf-8")
         failed = [item["name"] for item in items if item["state"] == "failed"]
@@ -544,7 +556,7 @@ def _command(args):
                     args.warmups, args.repetitions, args.label, bandwidth_gbs=args.bandwidth, device=device,
                     baseline=baseline, quality_budget=(json_option(args.quality_budget, "--quality-budget")
                                                      if args.quality_budget else None),
-                    exactness=args.exactness, context_tokens=args.context, requested_context=requested(args),
+                    exactness=args.exactness, speculative_match=args.speculative_match, context_tokens=args.context, requested_context=requested(args),
                     vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
                     context_reserve_bytes=round(reserve_gib(args) * (1 << 30)) if reserve_gib(args) is not None else None,
                     abort_disturbed=not args.keep_disturbed, url=args.url, served_model=args.served_model,

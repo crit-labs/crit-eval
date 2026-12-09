@@ -1,5 +1,5 @@
 """The speed parts of a run: greedy and sampled speed, the sampling check, held-out prompts, a wider draft and
-exactness against plain greedy."""
+speculative_match against plain greedy."""
 from .jitter import heldout_prompt
 from .hostload import HostLoad, contended, wait_for_quiet
 from ..limits import headroom
@@ -18,7 +18,7 @@ def run_speed(engine, info, prepared, protocol, warmups, repetitions, log, conti
               after_first=None, admit=None, warmed=None):
     """Speed cases. With a pinned continuation and a replaying adapter, every speed KPI comes from replays
     of the pinned text (identical for every engine) and two free generations record the engine's own
-    output for repeatability and exactness; otherwise the KPIs come from free generation. After the case's
+    output for repeatability and speculative_match; otherwise the KPIs come from free generation. After the case's
     repetitions, one more when they disagree (protocol speed.extra_repetition); a single repetition is compared
     with the warmup before it, and may get two more. Before them, a request whose decode differs from the one before it
     by more than speed.steady_state's tolerance is one more warmup, up to its max_warmup_runs: an engine that adapts
@@ -409,7 +409,7 @@ def run_sampling_check(engine, info, prepared, protocol, log, checked=None):
     if not hasattr(engine, "generate_sampled") or settings is None:
         return {"status": "unsupported", "reason": "the engine cannot sample"}
     top = int(rule["top_logprobs"])
-    rows, cases, sources = [], {}, set()
+    rows, cases, sources, skipped = [], {}, set(), {}
     for case in prepared["speed"]:
         prompt, n = case["prompt_ids"], case["output_tokens"]
         if len(prompt) + n > info["max_context"]:
@@ -423,8 +423,10 @@ def run_sampling_check(engine, info, prepared, protocol, log, checked=None):
                                                            sampling=sampled_request(settings, rule["seed"]),
                                                            logprobs=top))
             except RuntimeError as error:
-                log(f"sampling check: unsupported ({error})")
-                return {"status": "unsupported", "reason": f"a sampled reply with log-probabilities failed: {error}"}
+                # One case the server will not report (llama-server: none with tools) leaves the others to judge.
+                log(f"sampling check {case['id']}: skipped ({error})")
+                skipped[case["id"]] = str(error)
+                continue
             sources.add("own request")
         if not reported:
             log("sampling check: unsupported (the engine reports no log-probabilities for sampled tokens)")
@@ -436,6 +438,10 @@ def run_sampling_check(engine, info, prepared, protocol, log, checked=None):
         rows += case_rows
         cases[case["id"]] = metrics.sampling_calibration(case_rows, settings, rule["seed"], prepared.get("valid_vocab"),
                                                          float(rule["tail_tolerance"]))
+    if skipped and not cases:
+        log("sampling check: unsupported (every sampled reply with log-probabilities failed)")
+        return {"status": "unsupported", "reason": "a sampled reply with log-probabilities failed: "
+                + next(iter(skipped.values()))}
     found = metrics.sampling_calibration(rows, settings, rule["seed"], prepared.get("valid_vocab"),
                                          float(rule["tail_tolerance"]))
     enough = found["tokens"] >= int(rule["min_tokens"])
@@ -445,7 +451,7 @@ def run_sampling_check(engine, info, prepared, protocol, log, checked=None):
         "distribution" + ("" if enough else f" (fewer than {rule['min_tokens']} judged: unmeasured)"))
     return {"status": "measured", "sampling": settings, "sampling_source": prepared.get("sampling_source"),
             **found, "z_max": float(rule["z_max"]), "min_tokens": int(rule["min_tokens"]), "passed": passed,
-            "replies": " and ".join(sorted(sources)), "cases": cases}
+            "replies": " and ".join(sorted(sources)), "cases": cases, **({"skipped": skipped} if skipped else {})}
 
 
 def cannot_sample(engine, prepared):
@@ -524,7 +530,7 @@ def run_wider_draft(module, model, config, prepared, speed, wider, log, context_
     return {"width": width, "engine_width": info.get("draft_width"), "config": overrides, "cases": cases}
 
 
-def run_exactness(module, model, config, prepared, speed, log, mode="reported", context_tokens=None, engine=None,
+def run_speculative_match(module, model, config, prepared, speed, log, mode="reported", context_tokens=None, engine=None,
                   info=None):
     """Plain greedy output of every measured speed case against the speculative output. With `engine` (a
     speculative engine whose plain_on_engine holds) the plain requests run on it; otherwise on a second
@@ -539,14 +545,14 @@ def run_exactness(module, model, config, prepared, speed, log, mode="reported", 
             if measured.get("status") != "measured":
                 continue
             # Plain decoding on the speculative engine itself, else the case's own request on the plain one.
-            tokens, sample, _ = send(engine, case_request(case, "exactness", decode="plain" if shared else "free"))
+            tokens, sample, _ = send(engine, case_request(case, "speculative_match", decode="plain" if shared else "free"))
             samples.append(sample)
             steps[case["id"]] = headroom.step_ms_from([sample])
             diverge = next((i for i, (a, b) in enumerate(zip(tokens, measured["tokens"])) if a != b), None)
             agreeing = len(tokens) if diverge is None else diverge
             cases[case["id"]] = {"identical": diverge is None, "first_difference": diverge,
                                  "agreeing_prefix": agreeing / max(len(tokens), 1)}
-            log(f"exactness {case['id']}: {'identical' if diverge is None else f'differs at token {diverge}'}")
+            log(f"speculative_match {case['id']}: {'identical' if diverge is None else f'differs at token {diverge}'}")
         return {"mode": mode, "baseline": info["configuration"], "engine": "shared" if shared else "separate",
                 "cases": cases,
                 "identical": all(c["identical"] for c in cases.values()),

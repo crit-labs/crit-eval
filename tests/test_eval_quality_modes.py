@@ -157,8 +157,9 @@ class ActivationTests(unittest.TestCase):
             precheck.run_precheck(None, "m", "d", 8, quality_mode="as_quantized")
         protocol = load_json(EVAL_DIR / "protocol.json")
         self.assertEqual(set(protocol["quality"]["mode_thresholds"]) - {"rule"}, {"speed"})
-        self.assertEqual(set(protocol["quality"]["honesty"]["modes"]), {"speed"})
-        self.assertEqual(protocol["forks"]["modes"], ["speed"])
+        # Exactness is the setting's, not the mode's (protocol exactness).
+        self.assertEqual(set(protocol["quality"]["honesty"]["settings"]), {"relaxed"})
+        self.assertEqual(protocol["forks"]["settings"], ["relaxed"])
         self.assertNotIn("as_quantized", json.dumps(protocol))
         with self.assertRaisesRegex(ValueError, "quality mode 'as_quantized' has no budget in the protocol: preserve or speed"):
             quality_checks.quality_thresholds(protocol, mode="as_quantized")

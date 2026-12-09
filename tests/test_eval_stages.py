@@ -50,7 +50,7 @@ class StagedRunTests(unittest.TestCase):
         self.assertEqual(result["sampled_speed"]["status"], "measured")
         self.assertEqual(result["sampled_speed"]["repetitions"], 1)
         # Exactness on the two shortest cases, on the shared engine.
-        self.assertEqual(sorted(result["exactness"]["cases"]), ["long", "short"])
+        self.assertEqual(sorted(result["speculative_match"]["cases"]), ["long", "short"])
         # The curve stops at its first point: no request fills the required context, so capacity is unmeasured.
         self.assertEqual(list(result["context"]["points"]), ["32768"])
         self.assertFalse(result["context"]["certified"])
@@ -98,7 +98,7 @@ class StagedRunTests(unittest.TestCase):
         # Stage 1 measures the held-out prompts whatever the budget left: they are every later Eval's baseline.
         self.assertEqual(result["heldout"]["status"], "measured")
         self.assertIn("heldout", result["history"]["served_between"])
-        self.assertEqual(result["exactness"]["status"], "unmeasured")
+        self.assertEqual(result["speculative_match"]["status"], "unmeasured")
         self.assertNotIn("points", result["context"])
         self.assertIsNone(result["context"]["lower"]["context"])
         self.assertNotIn("lower_context", result["timing"]["parts"])
@@ -154,7 +154,7 @@ class StagedRunTests(unittest.TestCase):
         cases = {"a": {"status": "measured", "repeatable": True, "outputs": 2, "samples": []},
                  "b": {"status": "measured", "repeatable": True, "outputs": 1, "samples": [{"warmup": False}]}}
         found = next(g for g in status._gates({"speed": {"cases": cases}, "context": {}, "requirements": {
-            "exactness": "reported"}}) if g["name"] == "repeatable")
+            "exactness": "strict", "speculative_match": "reported"}}) if g["name"] == "repeatable")
         self.assertEqual((found["state"], found["detail"]), ("pass", "1/1 cases repeat their output; decoded once, "
                                                                      "not compared: b"))
 
@@ -404,7 +404,7 @@ class StatusDetailTests(unittest.TestCase):
 
     def test_a_staged_run_times_its_fork_judging(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = run(directory, stage=1, quality_mode="speed")
+            result = run(directory, stage=1, exactness="relaxed")
         self.assertIn("forks", result["timing"]["parts"])
 
 

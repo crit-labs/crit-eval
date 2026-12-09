@@ -9,6 +9,72 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
+### Overview
+
+crit-eval 0.10.0 releases protocol crit-eval-v0.10.0, which starts a new series: results do not compare with v0.9.x
+ones. A run now judges in an exactness setting, crit Core's setting of the same name: `strict` (the default) or
+`relaxed` (`crit eval run --exactness`), independent of the quality mode, which now sets only the drift budget and
+the prefill limits. The near-tie forks and the honesty check's looser bound come with `relaxed`, no longer with
+quality mode `speed`, so a speed-mode engine that relied on them passes as before with `--exactness relaxed`. An
+engine whose facts state the levels its rows keep gets the `exactness` gate, and a strict run judges the speculative
+match `required`. The speculative check is renamed `speculative_match` (`--speculative-match reported|required`;
+the old `--exactness reported|required` is refused with a message naming the new flag). `crit eval kernels` reports a
+decode's kernel launches a round. A server that refuses log-probabilities on one case (llama-server with tools and
+streaming) no longer stops the run: the sampling check skips that case and lists it. crit 0.29.0 ships with
+crit-eval 0.10.0, which needs crit-core and crit-models 0.29.0 or later.
+
+### Added
+
+- `crit eval kernels` reports a decode's kernel launches a round (`per_round` in each case's decode and in the
+  decode phase, and a line of the printed report): all launches over the rounds `generate()` returns, the
+  framework's own operations among them (torch's element-wise, copy, reduction and indexing kernels, by their
+  `at::native::` namespace) and each prefill-floor term's. Each phase and case also keeps `framework_launches` and
+  `term_launches`. An engine that reports no rounds gets the counts and nothing a round. Reported, not judged.
+  Test: tests/test_eval_kernels.py (a decode of three rounds with framework kernels between its own).
+- `crit eval run --exactness strict|relaxed` and `crit eval precheck --exactness`: the exactness setting a run
+  judges in, crit Core's setting of the same name, `strict` by default and independent of the quality mode
+  (protocol `exactness`, [measurements](docs/MEASUREMENTS.md#exactness-setting)). `strict` asks prompt rows that
+  keep the bits of the same token decoded and decode rows that do not depend on the batch: the honesty check holds
+  the two paths to 1e-3 nats and every output difference fails. `relaxed` asks repeatable rows: the honesty check
+  bounds the paths (2 nats a token, 0.1 a reply's mean) and a difference that parts at a near-tie passes the
+  repeatable, request_history, prompt_cache and concurrency gates (forks). A real fault fails in either. The
+  result records it (`requirements.exactness`). An engine whose facts state the levels its rows keep gets the
+  `exactness` gate, which fails a phase below the setting and names the phase, the level and the plugins, and in
+  `strict` fails an engine whose facts name a plugin that states no level for a phase (`exactness.unstated`: crit
+  Core labels it `relaxed`, since nothing proves those rows), naming the plugin and the phases.
+  Test: tests/test_eval_exactness_setting.py.
+- `strict` judges the speculative match `required` whatever `--speculative-match` says: a strict engine's verify rows
+  have the bits of the same tokens decoded, so its speculative greedy output is its plain greedy output; `relaxed`
+  keeps the run's choice (default `reported`). `fixed.judged_speculative_match` gives the mode, the result records it
+  in `requirements.speculative_match`, and protocol `speculative_match.settings` states the rule.
+  Tests: tests/test_eval_exactness_setting.py, tests/test_eval.py.
+
+### Changed
+
+- Protocol crit-eval-v0.10.0 starts a new series: the near-tie forks and the honesty check's bound come with the
+  exactness setting `relaxed`, no longer with quality mode `speed`, and a run judges in `strict` unless it names
+  `relaxed`. A speed-mode engine that relied on forks or the bound passes as before with `--exactness relaxed`.
+  An engine that states its levels is still judged by them. `compare` and `--baseline` compare results of one
+  setting only; a result from before the setting reads as `relaxed` in `speed` and `strict` in `preserve`, the
+  rules it was judged by. The quality mode now sets only the drift budget and the prefill limits.
+- The speculative check is named `speculative_match`: `crit eval run --speculative-match reported|required`
+  (was `--exactness reported|required`), the part and its `--only` name, the gate, the result key, the
+  requirements entry, the protocol section (`speculative_match`, `requests.overrides.speculative_match`) and
+  `stages.speculative_match_cases`. `--exactness reported|required` is refused with a message naming the new
+  flag. A result from before the rename is read the same way.
+- crit-eval reads the exactness settings from crit Core (`crit_plugins.exactness.EXACTNESS_SETTINGS`,
+  `DEFAULT_EXACTNESS`), which crit 0.29.0 ships first: crit-core and crit-models 0.29.0 or later.
+
+### Fixed
+
+- A server that refuses log-probabilities on one case no longer stops the run. llama-server answers a request that
+  asks for log-probabilities with tools and streaming with a 400, which ended the whole run at the tool-call case's
+  sampled warmup. The refusal is now the RuntimeError the warmup already falls back from, and the sampling check
+  judges the other cases and lists the skipped one. Tests: tests/test_eval.py, tests/test_eval_server.py,
+  tests/test_eval_requests.py.
+
 ## [0.9.1] - 2026-12-02
 
 ### Overview

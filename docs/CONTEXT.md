@@ -58,7 +58,7 @@ own checkout's, else the crit checkout's of the crit-core it imports, else none 
 unmeasured.
 
 - **One build:** the engine opens with `context_tokens` set to the requirement, and speed,
-  quality and exactness all run on it.
+  quality and the speculative match all run on it.
 - **Several GPUs:** with a device file of several (`crit eval probe --devices all`: each GPU's figures and
   every pair's copy rate) the members' memory counts together, each keeping its headroom and reserve, and the
   floors price the set as one device by the faster split of the weights across it
