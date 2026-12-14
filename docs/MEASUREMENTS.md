@@ -133,6 +133,16 @@ driver averages over its own window lags a short request. Without NVML, with `CU
 a GPU NVML cannot find or a driver that reports neither figure, `energy` is `unmeasured` with the reason, and so is a
 case whose requests a resumed round's journal answered. No gate or score reads it.
 
+**Start** (reported, not judged; [start.py](../crit_eval/run/start.py)): an engine that serves fast but takes minutes
+to start costs every restart those minutes. The result's `start` is how long the engine took to open (`seconds`:
+Eval's own timing of the open, `load_ms` in seconds, `source` `opened`; for a served engine, `--url`, its server's
+load as the engine reports it, `source` `served`) and, where the engine's telemetry carries an account of it (crit
+Core's `load.start`), where the seconds went: `phases` (the load's steps), `plugins` (each plugin's import and
+factory) and `built` (the new entries the load made in the kernel and plugin caches), with `cold` true when it built
+anything a later start reopens. `status` prints it and marks a warm start (`cold` false) past 30 s, the budget crit
+serve and `crit run serve --check` hold a warm start to; `compare` puts each result's start beside the first one's
+and marks one 3 s and 20% slower. No gate or score reads it.
+
 <a id="host-quiet"></a>
 
 **Host quiet** (`speed.host_quiet`, from crit-eval-v0.9.1; the `host_quiet` gate): an engine that computes on the

@@ -39,6 +39,7 @@ from .. import load_json, protocol_series, protocol_version
 from ..quality import fixed
 from . import metrics
 from ..run.forks import describe, near_ties
+from ..run.start import WARM_BUDGET_SECONDS, over_budget, start_text
 from ..limits.ceiling import best_rates
 
 # Shown when served and scored log-probabilities of the same tokens differ: the usual cause in a speculative engine.
@@ -908,6 +909,19 @@ def _energy_kpi(result):
             **{name: row for name, row in suites.items() if row}}
 
 
+def _start_kpi(result):
+    """The engine's start (crit_eval.run.start; reported, not judged): the result's start with its budget and whether
+    a warm start ran past it. None for a result measured before Eval recorded it."""
+    found = result.get("start")
+    if not found:
+        return None
+    return {**found, "budget_seconds": WARM_BUDGET_SECONDS, "over_budget": over_budget(found)}
+
+
+def _render_start(s):
+    return [f"  start    {start_text(s, s.get('budget_seconds') or WARM_BUDGET_SECONDS)} (reported, not judged)"]
+
+
 def _render_energy(e):
     if e["status"] != "measured":
         return [f"  energy   unmeasured: {e['reason']}"]
@@ -1286,7 +1300,7 @@ def build(result, protocol, baseline=None):
             "track": (result.get("track") or {}).get("closed"),
             "perplexity": perplexity, "kl_divergence": kl_divergence, "stalls": _stalls_kpi(speed),
             "tool_calls": _tool_calls_kpi(speed), "concurrency": _concurrency_kpi(result),
-            "energy": _energy_kpi(result)}
+            "energy": _energy_kpi(result), "start": _start_kpi(result)}
     missing = list(room.get("missing", []))
     if suite != "sampled":
         missing.append(f"decode speed: no sampled decode ({_no_sampled(result)}); the greedy suite's decode is a "
@@ -1756,6 +1770,8 @@ def _rest_lines(status, p, t, e):
         lines += _render_tool_calls(k["tool_calls"])
     if k.get("energy"):
         lines += _render_energy(k["energy"])
+    if k.get("start"):
+        lines += _render_start(k["start"])
     c = k.get("context")
     if c and c.get("required"):
         line = (f"  context  {c['required']:,} tokens required ({c['source']}"
