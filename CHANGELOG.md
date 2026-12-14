@@ -9,6 +9,24 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-14
+
+### Overview
+
+crit-eval 0.10.1 keeps protocol crit-eval-v0.10.0: no score moves, and its results compare with 0.10.0's. A result
+now records the engine's start: how long the engine took to open and, where its telemetry carries crit Core's
+account of it (crit 0.30.0's `load.start`), its phases, each plugin's import and factory, what it built and whether
+it was cold. `status` prints it and marks a warm start past 30 s, and `compare` marks a start that grew. The start is
+reported, not judged. crit-eval 0.10.1 ships with crit 0.30.0.
+
+### Added
+
+- The engine's start as a result (`start`, reported, not judged): how long the engine took to open (Eval's timing,
+  or a served engine's load as it reports it) and, where its telemetry carries crit Core's account (`load.start`),
+  its phases, each plugin's import and factory, what it built and whether it was cold. `status` prints it and marks a
+  warm start past 30 s; `compare` puts each start beside the first result's and marks one 3 s and 20% slower, so a
+  start that grows shows in the result that grew it (docs/MEASUREMENTS.md, Start).
+
 ## [0.10.0] - 2026-12-09
 
 ### Overview

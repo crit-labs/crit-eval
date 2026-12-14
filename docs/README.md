@@ -433,7 +433,7 @@ crit-eval 0.8.1 kept `crit-eval-v0.8.1` (no release kept `crit-eval-v0.8.0`); th
 part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`);
 the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept; the changes since
 ran under `crit-eval-v0.10.0`, which starts a new series (exactness is a setting of its own, strict by default, and
-judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 kept.
+judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 kept and 0.10.1 keeps.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)

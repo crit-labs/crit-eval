@@ -27,6 +27,7 @@ from .forks import judge_forks
 from .history import compare_followup, compare_history, history_cases, history_outputs, run_followup
 from .jitter import new_seed, record as jitter_record
 from .tracks import closed as closed_track, engine_loads, mode_budgets
+from .start import start_of, start_text
 from .long_context import (compare_lower, context_requirement, run_context, run_lower_context, run_required_again,
                            run_retrieval)
 from .quality_checks import (merge_honesty, merge_quality, qualification_lines, qualify, quality_spec,
@@ -449,6 +450,8 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
         engine, info = open_engine(module, model, config, speculative=True, context_tokens=required,
                                    exact_prompts="quality" in parts)
     result["load_ms"] = (journal.clock() - started) * 1000
+    # The start (crit_eval.run.start): Eval's timing of the open with the engine's own account of where it went.
+    result["start"] = start_of(engine, result["load_ms"], served=isinstance(module, Server))
     # A served engine's load count, again when its run ends: the closed track's one load (protocol tracks).
     result["engine_loads"] = {"first": engine_loads(engine), "last": None}
     result["engine"] = info if not info.get("native_libraries") else         {**info, "native_libraries": [portable_path(p) for p in info["native_libraries"]]}
@@ -463,7 +466,8 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
     memory = {"after_load": host.with_engine_reading(host.device_memory(indices=gpus), engine)}
     if info.get("native_libraries"):
         result["native_libraries"] = native_identity(info)
-    log(f"loaded {info['name']} in {result['load_ms'] / 1000:.1f} s")
+    log(f"loaded {info['name']} in {result['load_ms'] / 1000:.1f} s"
+        + (f" (start {start_text(result['start'])})" if result["start"] else ""))
 
     counters = Counters(engine)
     # The GPUs' power over the speed suites, on a side thread (crit_eval.run.energy; reported, not judged).

@@ -5,6 +5,10 @@ from .. import load_json, protocol_series
 from ..limits import headroom
 from ..run.host import summary
 from .status import _speculative_record, decode_text_identity, setting_of
+from ..run.start import start_text
+
+# A start marked slower than the first result's: 20% longer, and by more than 3 s (a start's own run-to-run noise).
+START_GROWTH, START_GROWTH_SECONDS = .20, 3.0
 
 
 def _fmt(value, spec):
@@ -162,6 +166,20 @@ def compare(paths):
                 cell += f", {consistency:.0%} equal serial"
             cells.append(cell)
         rows.append((f"Concurrency {clients} clients (aggregate tok/s)", cells))
+    if any(r.get("start") for r in results):
+        # The engine's start (crit_eval.run.start; reported, not judged), each beside the first result's: a start
+        # that grows shows in the result that grew it.
+        first = (results[0].get("start") or {}).get("seconds")
+        cells = []
+        for r in results:
+            s = r.get("start")
+            cell = start_text(s)
+            if s and first is not None and r is not results[0]:
+                grown = s["seconds"] - first
+                slower = grown > START_GROWTH_SECONDS and (first <= 0 or grown / first > START_GROWTH)
+                cell += f"; {grown:+,.1f} s vs {names[0]}" + (" ⚠slower" if slower else "")
+            cells.append(cell)
+        rows.append(("Start (reported, not judged)", cells))
     sets_seen = []
     for r in results:
         for name in (r.get("quality") or {}).get("sets") or {}:

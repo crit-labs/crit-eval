@@ -270,6 +270,15 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNotNone(room["projection"]["speed_of_light_score"])
             table = report.compare([data / "result.json", data / "result.json"])
             self.assertIn("Decode tok/s: short", table)
+            # The engine's start: Eval's timing of the open; the mock reports no account of it (crit_eval.run.start).
+            self.assertEqual((result["start"]["source"], result["start"]["cold"]), ("opened", None))
+            self.assertAlmostEqual(result["start"]["seconds"], result["load_ms"] / 1000, places=3)
+            self.assertIn("Start (reported, not judged)", table)
+            self.assertNotIn("slower", table)
+            slower = json.loads((data / "result.json").read_text())
+            slower["start"] = {**slower["start"], "seconds": slower["start"]["seconds"] + 40, "cold": False}
+            (data / "slower.json").write_text(json.dumps(slower))
+            self.assertIn("⚠slower", report.compare([data / "result.json", data / "slower.json"]))
             self.assertNotIn("Quality:", table)
             self.assertIn("Model pass vs bandwidth floor", table)
             self.assertIn("Decode ceiling", table)
