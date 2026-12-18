@@ -869,6 +869,36 @@ def _tool_calls_kpi(speed):
     return {"cases": rows, **{state: sum(r[state] for r in measured) for state in ("valid", "invalid", "truncated")}}
 
 
+def _images_kpi(result):
+    """The image cases' figures (protocol images; reported, never judged): None for a result without the part."""
+    found = result.get("images")
+    if not found:
+        return None
+    if found.get("status") != "measured":
+        return {"status": found.get("status"), "reason": found.get("reason")}
+    return {"status": "measured", "text_prompt_tokens": found["text_prompt_tokens"], "text_ttft_ms": found["text_ttft_ms"],
+            "reads_image": found["reads_image"], "repeats": found["repeats"], "complete": found["complete"],
+            "cases": {cid: {k: v for k, v in case.items() if k != "samples"} for cid, case in found["cases"].items()}}
+
+
+def _render_images(i):
+    if i["status"] != "measured":
+        return [f"  images   unmeasured ({i.get('reason')})"]
+    parts = []
+    for cid, case in i["cases"].items():
+        if case["status"] != "measured":
+            parts.append(f"{cid} {case['width']}x{case['height']} failed ({case.get('reason')})")
+            continue
+        parts.append(f"{cid} {case['width']}x{case['height']} {case['image_tokens']} tokens, first token "
+                     f"{_num(case['ttft_ms'], ',.0f')} ms, decode {_num(case['decode_tps'], '.0f')} tok/s")
+    reads = {True: "replies change with the image", False: "no reply changed with the image",
+             None: "no case measured"}[i["reads_image"]]
+    return ["  images   " + "; ".join(parts) + f"; the text alone {i['text_prompt_tokens']} tokens, first token "
+            f"{_num(i['text_ttft_ms'], ',.0f')} ms; {reads}"
+            + ("" if i["repeats"] in (True, None) else ", the same image gave two replies")
+            + " (reported, not judged)"]
+
+
 def _render_tool_calls(t):
     parts = []
     for cid, row in t["cases"].items():
@@ -998,7 +1028,10 @@ def _concurrency_kpi(result):
             # The run's single-stream hit rate the expectations are priced at: recorded for a model with weights off
             # the device only.
             "hit_rate": found.get("hit_rate"), "hit_rate_source": found.get("hit_rate_source"),
-            "levels": levels, "skipped": found["skipped"]}
+            "levels": levels, "skipped": found["skipped"],
+            # The open loop after the levels (protocol concurrency.open_loop; reported, never judged): absent from a
+            # result measured before it.
+            "open_loop": found.get("open_loop")}
 
 
 def _render_concurrency(c):
@@ -1033,6 +1066,37 @@ def _render_concurrency(c):
         lines.append(line)
     lines += [f"    {int(clients):>3} clients: skipped ({why})" for clients, why in c["skipped"].items()]
     lines += _render_speedup(c)
+    lines += _render_open_loop(c.get("open_loop"))
+    return lines
+
+
+def _render_open_loop(found):
+    """The open loop's lines (protocol concurrency.open_loop; reported, never judged): per load the offered rate, what
+    the server completed, the first tokens and the gaps between tokens at the median and the 99th percentile, the
+    requests in flight as the last one arrived, whether the load overloaded the server and the fairness index."""
+    if not found:
+        return []
+    if found["status"] != "measured":
+        return [f"    open loop unmeasured ({found['reason']})"]
+    lines = [f"    open loop (reported, not judged): Poisson arrivals, {found['requests']} {found['decode']} requests a "
+             f"load, at multiples of the {found['capacity_rps']:,.2f} requests/s the {found['capacity_level']}-client "
+             "level served"]
+    for load, row in found["rates"].items():
+        line = (f"      {float(load):g}x ({row['offered_rps']:,.2f} requests/s): {row['completed']}/{row['requests']} "
+                "completed")
+        if row["throughput_tps"]:
+            line += f", {row['throughput_tps']:,.1f} tok/s"
+        for name, label, digits in (("ttft_ms", "first token", 0), ("inter_token_ms", "between tokens", 1)):
+            found_at = row[name]
+            if found_at.get("p50") is not None and found_at.get("p99") is not None:
+                line += f"; {label} p50 {found_at['p50']:,.{digits}f} ms, p99 {found_at['p99']:,.{digits}f} ms"
+        line += f"; {row['in_flight_end']} in flight as the last arrived (peak {row['in_flight_peak']})"
+        if row["overloaded"] is not None:
+            line += ", overloaded: the queue kept growing" if row["overloaded"] else ", kept up"
+        if row["fairness"] is not None:
+            line += f"; fairness {row['fairness']:.2f}"
+        lines.append(line)
+    lines += [f"      {float(load):g}x: skipped ({why})" for load, why in found["skipped"].items()]
     return lines
 
 
@@ -1300,6 +1364,7 @@ def build(result, protocol, baseline=None):
             "track": (result.get("track") or {}).get("closed"),
             "perplexity": perplexity, "kl_divergence": kl_divergence, "stalls": _stalls_kpi(speed),
             "tool_calls": _tool_calls_kpi(speed), "concurrency": _concurrency_kpi(result),
+            "images": _images_kpi(result),
             "energy": _energy_kpi(result), "start": _start_kpi(result)}
     missing = list(room.get("missing", []))
     if suite != "sampled":
@@ -1813,6 +1878,8 @@ def _rest_lines(status, p, t, e):
                      + _drawn(h))
     if k.get("concurrency"):
         lines += _render_concurrency(k["concurrency"])
+    if k.get("images"):
+        lines += _render_images(k["images"])
     track = k.get("track")
     if track:
         verdict = {True: "qualifies (the card declares the rest)", False: "open track only",

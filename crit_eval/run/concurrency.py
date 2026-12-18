@@ -14,7 +14,15 @@ peak and the replies streaming at once (whether the requests ran together), each
 decode speed, each speed-case reply against that case's serial greedy reply to the same request (in quality mode speed,
 each difference judged as protocol forks judges one), the level's aggregate against the batched ceiling (crit_eval.limits.batched), and its
 speedup over the 1-client level beside the speedup the cost model expects (protocol concurrency.speedup; reported, not
-judged)."""
+judged).
+
+After the levels, the open loop (protocol concurrency.open_loop; reported, never judged): requests sent at seeded
+Poisson arrival times, whatever the server is doing, at rates below, near and above the capacity the closed loops
+measured. A closed loop cannot overload a server, since each client waits for its reply; the open loop shows what the
+requests see when they do not wait: the first token and the gaps between tokens at their percentiles, whether the
+requests in flight keep growing, and how evenly the server treats them (run_open_loop)."""
+import random
+
 from ..limits.batched import drafted_floor, step_floor
 from ..limits.context import token_text
 from ..limits.tiers import hit_rate
@@ -22,7 +30,7 @@ from ..reports import metrics
 from .estimate import duration
 from .forks import ForkJudge
 from .outcomes import RequestRecord, StreamOutcome, validate_cohort
-from .requests import case_request, request_sha256, send_cohort
+from .requests import case_request, request_sha256, send_arrivals, send_cohort
 from .speed import cannot_sample
 from ..quality.prepare import sampled_request
 
@@ -183,6 +191,136 @@ def summarize(found, clients, prompts_of, serial, strings, ceiling, mean_context
                                                           "unmeasured")} if expected[0] else None),
         "expected_at_missing": expected[1] or None,
     }
+
+
+def arrival_offsets(count, rate, seed):
+    """When each of `count` open-loop requests is sent, in seconds from the start (protocol concurrency.open_loop.
+    arrivals): a Poisson process of `rate` requests a second, the first at 0, its gaps the seed's exponential draws
+    over the rate, so every rate sends the same pattern at its own pace."""
+    draws = random.Random(f"crit-eval open loop {seed}")
+    offsets = [0.0]
+    for _ in range(count - 1):
+        offsets.append(offsets[-1] + draws.expovariate(1.0) / rate)
+    return offsets
+
+
+def fairness(values):
+    """Jain's fairness index of `values`: (sum x)^2 / (n sum x^2), 1 when every request got the same and 1/n when one
+    got everything. None without a positive value."""
+    values = [v for v in values if v is not None]
+    squares = sum(v * v for v in values)
+    return sum(values) ** 2 / (len(values) * squares) if squares > 0 else None
+
+
+def slope(points):
+    """The least-squares slope of (x, y) points; None with fewer than three or no spread in x."""
+    if len(points) < 3:
+        return None
+    mean_x, mean_y = sum(x for x, _ in points) / len(points), sum(y for _, y in points) / len(points)
+    spread = sum((x - mean_x) ** 2 for x, _ in points)
+    return sum((x - mean_x) * (y - mean_y) for x, y in points) / spread if spread > 0 else None
+
+
+def percentiles(values, rule):
+    """{"p50": ..., "p90": ..., ...} of `values` at the rule's percentiles (nearest rank; None without a value)."""
+    return {f"p{share}": percentile(values, share / 100) for share in rule["percentiles"]}
+
+
+def summarize_open(found, offsets, offered, rule):
+    """One open-loop rate's figures from an engine's arrivals rows (request i scheduled at offsets[i]). Times a
+    request sees count from when it was scheduled, not from when the client got to send it, so a load generator that
+    falls behind cannot hide a wait (send_lag_ms_max says how far it fell)."""
+    rows = sorted(found["requests"], key=lambda row: row["client"])
+    done = [row for row in rows if not row["errors"] and row["completion_tokens"]]
+    wall = max([found["seconds"]] + [row["finished"] for row in rows])
+    scheduled = {row["client"]: offsets[row["client"]] for row in rows}
+    ttft = [(row["first"] - scheduled[row["client"]]) * 1000 for row in done if row["first"] is not None]
+    gaps = [(row["last"] - row["first"]) / (row["completion_tokens"] - 1) * 1000 for row in done
+            if row["completion_tokens"] > 1 and row["first"] is not None and row["last"] and row["last"] > row["first"]]
+    sojourn = [(row["finished"] - scheduled[row["client"]]) * 1000 for row in done]
+    # The requests in the system (scheduled, not yet ended) as each request arrives.
+    flight = [(at, sum(1 for row in rows if scheduled[row["client"]] <= at < row["finished"])) for at in offsets]
+    span = offsets[-1]
+    growth = slope([(at, n) for at, n in flight if at >= span / 2]) if span > 0 else None
+    share = growth / offered if growth is not None else None
+    third = len(done) // 3
+    ordered = [(row["finished"] - scheduled[row["client"]]) for row in done]   # in arrival order
+    drift = (percentile(ordered[-third:], .5) / percentile(ordered[:third], .5)
+             if third and percentile(ordered[:third], .5) else None)
+    limits = rule["overload"]
+    overloaded = (None if share is None or drift is None else
+                  share >= limits["queue_growth_share"] and drift >= limits["latency_growth"])
+    errors = [f"{row['client']}: {error}" for row in rows for error in row["errors"]]
+    return {
+        "requests": len(rows), "completed": len(done), "failed": len(rows) - len(done), "errors": errors[:20],
+        "offered_rps": offered, "arrival_seconds": round(span, 6), "wall_seconds": round(wall, 6),
+        # What the server completed over the rate's wall interval (first request scheduled to last reply read).
+        "completed_rps": len(done) / wall if wall > 0 else None,
+        "throughput_tps": sum(row["completion_tokens"] for row in done) / wall if wall > 0 else None,
+        "ttft_ms": percentiles(ttft, rule), "inter_token_ms": percentiles(gaps, rule),
+        "latency_ms": percentiles(sojourn, rule),
+        "send_lag_ms_max": max(((row["started"] - scheduled[row["client"]]) * 1000 for row in rows), default=None),
+        # Queue growth: the requests in the system at the peak and as the last one arrived, the slope of that count
+        # over the second half of the arrivals (the first half fills the server), as a share of the offered rate, and
+        # the time in the system of the last third of the requests over the first third's (medians).
+        "in_flight_peak": max((n for _, n in flight), default=0), "in_flight_end": flight[-1][1] if flight else 0,
+        "queue_growth_rps": growth, "queue_growth_share": share, "latency_growth": drift, "overloaded": overloaded,
+        # Jain's index over each completed request's tokens a second of its time in the system.
+        "fairness": fairness([row["completion_tokens"] / (row["finished"] - scheduled[row["client"]]) for row in done
+                              if row["finished"] > scheduled[row["client"]]]),
+    }
+
+
+def run_open_loop(engine, prepared, protocol, out, prompts, seed_of, unsampled, log, fits=None):
+    """The open loop on an engine that sends arrivals (protocol concurrency.open_loop), from the closed loops' levels
+    in `out`: reported, never judged, and after every level, so no level's figure sees it."""
+    rule = protocol["concurrency"]["open_loop"]
+    if not callable(getattr(engine, "arrivals", None)):
+        return {"status": "unmeasured", "reason": "the engine sends no open-loop arrivals (a served engine does, and "
+                                                  "a package whose crit Core adapter has arrivals)"}
+    # The capacity: the best aggregate a qualified level measured (sampled, or greedy for an engine that cannot
+    # sample), in requests a second at the mean output tokens of the open loop's requests.
+    best = None
+    for clients, level in out["levels"].items():
+        rate = level["aggregate_tps"] or (level["greedy"]["aggregate_tps"] if unsampled else None)
+        if level["qualified"] and rate and (best is None or rate > best[1]):
+            best = (int(clients), rate)
+    if best is None:
+        return {"status": "unmeasured", "reason": "no closed-loop level qualified, so there is no capacity to set "
+                                                  "the rates from"}
+    count = min(rule["max_requests"], max(rule["min_requests"],
+                                          best[0] * int(protocol["concurrency"]["requests_per_client"])))
+    sent = [prompts[i % len(prompts)] for i in range(count)]
+    mean_output = sum(p["request"]["output_tokens"] for p in sent) / count
+    capacity = best[1] / mean_output
+    found = {"status": "measured", "judged": False, "capacity_level": best[0], "capacity_tps": best[1],
+             "capacity_rps": capacity, "requests": count, "seed": rule["seed"],
+             "decode": "greedy" if unsampled else "sampled", "rates": {}, "skipped": {}}
+    for load in rule["loads"]:
+        offered = load * capacity
+        seconds = count / (min(load, 1.0) * capacity)   # the arrivals, or the server working them off at capacity
+        if fits is not None and not fits(f"concurrency open loop@{load:g}", seconds):
+            found["skipped"][f"{load:g}"] = f"over budget: about {duration(seconds)}"
+            continue
+        offsets = arrival_offsets(count, offered, rule["seed"])
+        requests = [p["request"] if unsampled else
+                    case_request(p["entry"], "concurrency", protocol,
+                                 sampling=sampled_request(prepared["sampling"], seed_of[p["id"]])) for p in sent]
+        rows = send_arrivals(engine, requests, offsets)
+        rate = {"load": load, **summarize_open(rows, offsets, offered, rule)}
+        found["rates"][f"{load:g}"] = rate
+        ttft, gaps = rate["ttft_ms"], rate["inter_token_ms"]
+        log(f"concurrency open loop {load:g}x capacity ({offered:.2f} requests/s): "
+            f"{rate['completed']}/{rate['requests']} completed"
+            + (f", {rate['throughput_tps']:.1f} tok/s" if rate["throughput_tps"] else "")
+            + (f", first token p50 {ttft['p50']:,.0f} ms, p99 {ttft['p99']:,.0f} ms" if ttft.get("p50") is not None
+               and ttft.get("p99") is not None else "")
+            + (f", between tokens p50 {gaps['p50']:.1f} ms, p99 {gaps['p99']:.1f} ms" if gaps.get("p50") is not None
+               and gaps.get("p99") is not None else "")
+            + f", {rate['in_flight_end']} in flight as the last arrived"
+            + (", overloaded" if rate["overloaded"] else "")
+            + (f", fairness {rate['fairness']:.2f}" if rate["fairness"] is not None else ""))
+    return found
 
 
 def expectations(found):
@@ -349,6 +487,9 @@ def run_concurrency(engine, info, prepared, protocol, result, required, log, fit
                if consistent["compared"] else "")
             + (f", {level['fraction_of_ceiling']:.0%} of its ceiling" if level["fraction_of_ceiling"] else ""))
     expectations(out["levels"])
+    out["open_loop"] = run_open_loop(engine, prepared, protocol, out, prompts, seed_of, unsampled, log, fits)
+    if out["open_loop"]["status"] != "measured":
+        log(f"concurrency open loop: unmeasured ({out['open_loop']['reason']})")
     if terms:
         # A drafting engine that states no width has no drafted ceiling (None): drafted_floor says what is missing.
         width = (int(info["draft_width"]) if info.get("draft_width") else None) if info.get("speculative") else 0

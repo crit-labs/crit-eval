@@ -13,6 +13,7 @@ from ..limits.batched import batch_terms
 from ..limits.ceiling import best_rates, model_ceiling, model_config
 from .chat import Server
 from .concurrency import run_concurrency
+from .images import run_images
 from .deadline import Hung, RequestDeadline
 from .estimate import estimate, summary as estimate_summary
 from ..limits.context import (GIB, draft_step_bytes, interpolated_curve, link_gbs, pass_bytes, placement,
@@ -47,7 +48,8 @@ SPECULATIVE_MATCH = fixed.SPECULATIVE_MATCH   # must speculative greedy output e
 # crit eval run's own default is.
 VRAM_HEADROOM_BYTES = round(VRAM_HEADROOM_GIB * GIB)
 
-PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency")
+PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency",
+         "images")
 
 
 class PartTimes:
@@ -506,6 +508,11 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                 result["concurrency"] = run_concurrency(engine, info, prepared, protocol, result, required, log, fits,
                                                         ceiling_inputs,
                                                         forks=status.forks_allowed(result), draft_bytes=own)
+        # protocol images: the run's last requests, after the concurrency part, so no other figure sees them; an
+        # engine that takes no images is sent none.
+        if "images" in parts and not result.get("stopped_early"):
+            with times.part("images"):
+                result["images"] = run_images(engine, info, protocol, log)
     try:
         if staged is not None:
             plan = _staged(result, engine, info, module, prepared, protocol, parts, log, continuations, required,

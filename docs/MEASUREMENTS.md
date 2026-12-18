@@ -978,7 +978,8 @@ with the case or the prompt length, is the submitter's declaration on its crit-h
 
 A run measures how a served engine that runs several requests at once does it
 ([concurrency.py](../crit_eval/run/concurrency.py), protocol `concurrency`), and the **concurrency gate** judges it
-(below). It leaves every single-stream figure and other gate as they were: it runs on the engine built for the
+(below). After its closed-loop levels it sends an [open loop](#open-loop) of Poisson arrivals, reported and never
+judged. It leaves every single-stream figure and other gate as they were: it runs on the engine built for the
 required context after every other part, the request history's closing request included. It needs a server (`crit eval run --url`, or
 `crit run ... eval` through crit serve) whose model card reports `max_concurrent_requests` above 1, as crit serve's
 does for a package declaring `chat-concurrent-v1`
@@ -1064,6 +1065,82 @@ first has no price); one that would pass it is named in `concurrency.skipped` an
 run and a profile measure every level. Each level is one line of the round's [journal](README.md#journal-and-resume),
 so a resumed round answers the levels it measured. `status` lists the levels with their figures and `compare` shows
 each level's aggregate and speedup side by side.
+
+### Open loop
+
+A closed loop cannot overload a server: each client sends its next request when its reply has ended, so the load
+falls as the server slows, and a level never holds more requests than it has clients. Users do not wait for each
+other. After the last level the part therefore sends an **open loop** (protocol `concurrency.open_loop`, from
+`crit-eval-v0.10.2`): requests at seeded Poisson arrival times, each on a connection of its own, whatever the earlier
+ones are doing. It is **reported, never judged**: no gate, goal, gap or stage choice reads it, and the levels, the
+concurrency gate and every other figure are what they are without it.
+
+The **capacity** is the best aggregate a qualified level measured (sampled; greedy for an engine that cannot
+sample) over the mean output tokens of the open loop's requests, in requests a second. Three **loads** offer 0.5,
+0.9 and 1.5 times that: below, near and above it. The arrivals are one pattern at every load and in every run: the
+first request at 0, each next one after an exponential gap drawn from the protocol's seed
+(`random.Random("crit-eval open loop 1").expovariate(1.0)`) over the offered rate. A load sends 4 x the capacity
+level's clients requests (at least 16, at most 128), request i the pool's prompt i mod its size as the levels send
+it (its case's own request, sampled at the prompt's own seed; no prompt cache).
+
+| Figure | Per load |
+| --- | --- |
+| `offered_rps`, `completed_rps`, `throughput_tps` | The rate offered, and the requests and completion tokens the server completed a second over the load's wall interval (first arrival to last reply read) |
+| `completed`, `failed`, `errors` | Requests that ended with a valid reply, and those the server refused or failed (counted and listed; nothing is disqualified) |
+| `ttft_ms`, `inter_token_ms`, `latency_ms` | P50, P90, P95 and P99 (nearest rank over the completed requests) of the time to the first reply text, of a request's mean gap between tokens ((last - first) / (tokens - 1)) and of its time in the system. Each counts from the request's **arrival time**, not from when the client got to send it (`send_lag_ms_max`: the furthest it fell behind) |
+| `in_flight_peak`, `in_flight_end` | The requests in the system (arrived, not ended) at the peak and as the last request arrived |
+| `queue_growth_rps`, `queue_growth_share` | The least-squares slope of that count over the arrivals of the second half of the arrival interval (the first half fills the server), and the slope over the offered rate: the share of the arrivals that pile up |
+| `latency_growth` | The median time in the system of the last third of the completed requests over the first third's |
+| `overloaded` | True when `queue_growth_share` is at least 0.1 and `latency_growth` at least 1.5: the requests in flight keep growing and each waits longer than the ones before it. Null where either is unmeasured |
+| `fairness` | Jain's index, (sum x)^2 / (n sum x^2), over each completed request's completion tokens a second of its time in the system: 1 when every request was served at the same rate, 1/n when one got everything |
+
+Read the three loads together: a server with room serves 1.5 times its closed-loop capacity as it serves half of it
+(the closed loops did not find its limit), one at its limit completes no more than the capacity while the first
+tokens' P99 and the requests in flight grow, and a low fairness index says some requests waited while others ran.
+A load near the capacity may show a growing queue in one run and none in the next: at 90% load a queue of Poisson
+arrivals swings widely over a hundred requests, which is why the figure is reported and not judged.
+
+A staged run measures a load while it fits the budget, priced as the longer of its arrivals and the server working
+the requests off at capacity (`open_loop.skipped` names one that would pass it); a certified run and a profile
+measure every load. Each load is one line of the round's journal. An engine whose adapter sends no arrivals (a
+package on a crit Core before `arrivals`) has the open loop unmeasured with the reason, and a result from before
+`crit-eval-v0.10.2` has none. `status` prints one line per load.
+
+## Images
+
+An engine that takes images gets the **image cases** (protocol `images`, from `crit-eval-v0.10.2`; `--only images`
+runs them alone). They are reported and never judged: no gate, goal, KPI or stage choice reads them. They are the
+run's last requests, after the concurrency part, so no other part's figure, gate or history check sees them, and an
+engine that takes no images is sent nothing (`images.status` `unmeasured` with the reason): its result is what it
+was without the part, with that one entry added.
+
+Eval makes the images itself, so no picture ships with the suite and a run needs no picture library: flat cells 32
+pixels a side, the cell at column cx, row cy the colour of the first three bytes of
+`sha256("crit-eval image <case id> <seed> <cx> <cy>")`, written as a PNG of 8 bits a channel with unfiltered rows
+(`crit_eval.run.images`). The three cases are 224 x 224, 896 x 320 and 1024 x 1024 pixels. Each is sent as a base64
+`data:` URL in an `image_url` part after the text "Describe this image in one sentence.", in one user message, as
+a greedy request of 32 output tokens that prefills its whole prompt.
+
+First the text goes alone, once. Then a case sends three requests: its image (seed 1), the same image again, and
+another image of the same size (seed 2). Per case the result holds
+
+- `prompt_tokens`, the prompt as the engine counts it, and `image_tokens`, what the image adds over the text alone
+  (its rows and what the chat template puts around them; `other_image_tokens` for the second image);
+- `ttft_ms` and `decode_tps`, the medians of the three requests, beside the text's own `text_ttft_ms`: the time to
+  the first token holds the image's decoding and its encoder;
+- `repeats`, whether the same image gave the same reply twice, and `distinct`, whether the other image gave another
+  reply.
+
+Over the cases, `reads_image` says whether some reply changed with the image: an engine that accepts images and
+answers from the text alone has it false. A case the engine refuses or fails (an image larger than it takes, a
+context too small) is `failed` with the reason, and the next case runs.
+
+An engine takes images where it has `generate_images(messages, max_new_tokens, on_tokens)`, which returns what
+`generate` returns for the messages given (and, for an engine that is not behind a server, `prompt_tokens`: the
+prompt's tokens with its images' rows). A served engine has it where its model card declares `chat-images-v1`, as
+crit serve's does for a package whose model plugin takes images. Core's in-process eval adapter has no
+`generate_images` yet, so `crit eval run --package` reports the part unmeasured; measure such a package through
+`crit serve` and `--url`. Each request is one line of the round's journal.
 
 ## Full-vocabulary comparison
 
