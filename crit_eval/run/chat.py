@@ -49,6 +49,10 @@ PLAIN_CAPABILITY = "chat-plain-v1"
 # A server that declares it takes crit.prompt_cache false: the request prefills every prompt token, whatever the
 # engine's prompt cache holds. Every request but those that may be served from a cache carries it.
 PROMPT_CACHE_CAPABILITY = "chat-prompt-cache-v1"
+# A server that declares it takes image parts in a message's content (protocol images).
+IMAGES_CAPABILITY = "chat-images-v1"
+# The prompt tokens an image is allowed for in a request's deadline before the server has counted any.
+IMAGE_TOKENS = 4096
 
 
 class Server:
@@ -273,6 +277,8 @@ class ChatEngine:
         self.switches_cache = PROMPT_CACHE_CAPABILITY in (card.get("capabilities") or [])
         # The package ends a reply's reasoning at a budget: retrieval asks with one and judges the answer.
         self.thinking_budget = THINKING_BUDGET_CAPABILITY in (card.get("capabilities") or [])
+        if IMAGES_CAPABILITY in (card.get("capabilities") or []):
+            self.generate_images = self._generate_images
         self.text = load_text(context["model"], server.chat_template)
         self.by_bytes = None  # ids_by_bytes, built for the first quality reply
         self.named = None     # the ids by_bytes names, for the first scored list read as served
@@ -435,6 +441,39 @@ class ChatEngine:
         if usage.get("prompt_tokens") == len(prompt):
             return prompt
         raise RuntimeError(rendered(self.server.url, usage.get("prompt_tokens"), len(rendered_ids)))
+
+    def _generate_images(self, messages, max_new_tokens, on_tokens):
+        """A greedy reply to chat messages whose content holds images (protocol images), on a server that declares
+        chat-images-v1: the messages go as they are, and the server's usage counts the prompt, the images' tokens
+        included. Every request prefills its whole prompt."""
+        body = {"model": self.model, "messages": messages, "max_tokens": max_new_tokens, "stream": True,
+                "stream_options": {"include_usage": True}, **self.applied(GREEDY_REQUEST), **self.extension()}
+        images = sum(1 for m in messages if isinstance(m["content"], list)
+                     for part in m["content"] if part.get("type") == "image_url")
+        text = "".join(part.get("text") or "" for m in messages if isinstance(m["content"], list)
+                       for part in m["content"])
+        expected = len(token_ids(self.text, text)) + images * IMAGE_TOKENS
+        pieces, usage, finish = [], None, None
+        for event in self._events(body, None, self.deadline.seconds(expected, max_new_tokens)):
+            if event.get("error"):
+                error = event["error"]
+                raise RuntimeError(f"{self.server.url} streamed an error: "
+                                   f"{error.get('message') if isinstance(error, dict) else error}")
+            usage = event.get("usage") or usage
+            for choice in event.get("choices") or []:
+                finish = choice.get("finish_reason") or finish
+                piece = reply_text(choice.get("delta") or {})
+                if piece:
+                    pieces.append(piece)
+                    on_tokens(token_ids(self.text, piece))
+        if not usage or not usage.get("completion_tokens"):
+            raise RuntimeError(f"{self.server.url} streamed no usage: it must support stream_options.include_usage")
+        prefilled(self.server, usage)
+        if not pieces:
+            raise RuntimeError(f"{self.server.url} streamed no reply text")
+        return {"tokens": token_ids(self.text, "".join(pieces)), "rounds": None,
+                "served": {"prompt_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
+                           "finish_reason": finish, "cached_tokens": cached_tokens(usage)}}
 
     def generate_sampled(self, prompt, max_new_tokens, on_tokens, sampling, logprobs=None, prompt_cache=False):
         """A sampled reply (protocol sampled_speed) at the sampling fields given; prompt_cache as generate's."""
@@ -611,11 +650,28 @@ class ChatEngine:
         (crit_eval.run.outcomes.validate_completion, plus cached prompt tokens) and the reply's tokens}. A request
         waits for each streamed event as long as the engine's earlier requests say it should, times the clients (a
         server that runs them one at a time); one past that raises Hung."""
+        return self._clients(clients, max_new_tokens, sampling, None)
+
+    def arrivals(self, prompts, max_new_tokens, offsets, sampling=None):
+        """One open-loop rate of the concurrency part (protocol concurrency.open_loop): request i (prompts[i], its
+        output tokens max_new_tokens or max_new_tokens[i], its sampling fields sampling[i] or greedy) is sent
+        offsets[i] seconds after the start, whatever the earlier requests are doing, each on a thread of its own, so
+        the load does not wait for the server. The rows are cohort's, client i's one request, `started` when it was
+        sent."""
+        lengths = ([[int(n)] for n in max_new_tokens] if isinstance(max_new_tokens, (list, tuple)) else max_new_tokens)
+        return self._clients([[prompt] for prompt in prompts], lengths,
+                             [[fields] for fields in sampling] if sampling else None, [float(o) for o in offsets])
+
+    def _clients(self, clients, max_new_tokens, sampling, offsets):
+        """cohort's and arrivals' clients, one thread each: client c starts offsets[c] seconds after the start (at
+        once without offsets) and sends its requests one after another."""
         start, rows, failures = threading.Event(), [], []
         epoch = [0.0]
 
         def client(index, prompts):
             start.wait()
+            if offsets:
+                time.sleep(max(0.0, epoch[0] + offsets[index] - time.perf_counter()))
             for position, prompt in enumerate(prompts):
                 try:
                     length = (max_new_tokens[index][position] if isinstance(max_new_tokens, (list, tuple))

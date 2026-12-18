@@ -1,6 +1,7 @@
 """The concurrency part (protocol concurrency): closed-loop clients against a fake server that runs several requests at
 once, the levels it measures, its aggregate, peak, per-request and consistency figures, the concurrency gate, its
-budget, journal and status, and the batched ceiling."""
+budget, journal and status, and the batched ceiling; and the open loop after the levels (seeded Poisson arrivals below,
+near and above the measured capacity), which shows a queueing server's overload where the closed loops cannot."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -197,7 +198,7 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertGreater(level["consistency"]["compared"], 0)
         # The server runs the clients at once: four of them deliver well over twice one's tokens per second.
         self.assertGreater(found["levels"]["4"]["aggregate_tps"], 2 * found["levels"]["1"]["aggregate_tps"])
-        self.assertEqual(self.server.peak, 4)
+        self.assertGreaterEqual(self.server.peak, 4)   # the open loop after the levels may hold more in flight
 
     def test_replies_that_differ_under_batching_are_reported_with_their_first_difference(self):
         self.server.unstable = True
@@ -599,9 +600,122 @@ class ConcurrencyTests(unittest.TestCase):
             self.server.shutdown()   # nothing left to serve: every request is in the journal
             again = runner.run(None, "unused-model", self.data, self.data / "b.json",
                                resume=self.data / "a.journal.jsonl", **options)
-        self.assertEqual(served, 4)
+        self.assertGreaterEqual(served, 4)   # the 4-client level; the open loop's arrivals may hold more in flight
         self.assertEqual(again["concurrency"]["levels"], first["concurrency"]["levels"])
+        self.assertEqual(again["concurrency"]["open_loop"], first["concurrency"]["open_loop"])   # each load one line
+        self.assertEqual(first["concurrency"]["open_loop"]["status"], "measured")
         self.assertEqual(again["journal"]["live_calls"], 0)
+
+    def test_open_loop_arrivals_are_one_seeded_poisson_pattern_at_each_rate(self):
+        slow, fast = concurrency.arrival_offsets(2000, 2.0, 1), concurrency.arrival_offsets(2000, 8.0, 1)
+        self.assertEqual(slow, concurrency.arrival_offsets(2000, 2.0, 1))          # the seed's, every run
+        self.assertNotEqual(slow, concurrency.arrival_offsets(2000, 2.0, 2))
+        self.assertEqual(slow[0], 0.0)
+        self.assertTrue(all(b > a for a, b in zip(slow, slow[1:])))
+        for a, b in zip(slow[1:], fast[1:]):                                       # the same pattern, four times as fast
+            self.assertAlmostEqual(a, 4 * b)
+        gaps = [b - a for a, b in zip(slow, slow[1:])]
+        mean = sum(gaps) / len(gaps)
+        self.assertAlmostEqual(mean, 0.5, delta=0.05)                              # exponential gaps of mean 1 / rate
+        self.assertAlmostEqual(sum((g - mean) ** 2 for g in gaps) / len(gaps), 0.25, delta=0.05)
+        # Jain's index: 1 for equal shares, 1/n when one request got everything.
+        self.assertAlmostEqual(concurrency.fairness([3.0, 3.0, 3.0, 3.0]), 1.0)
+        self.assertAlmostEqual(concurrency.fairness([4.0, 0.0, 0.0, 0.0]), 0.25)
+        self.assertIsNone(concurrency.fairness([]))
+        self.assertAlmostEqual(concurrency.slope([(0, 1), (1, 3), (2, 5)]), 2.0)
+        self.assertIsNone(concurrency.slope([(0, 1), (1, 3)]))
+
+    def open_protocol(self, requests=32):
+        self.protocol["concurrency"]["open_loop"].update(min_requests=requests, max_requests=requests)
+
+    def test_the_open_loop_reports_each_load_and_changes_no_level_or_gate(self):
+        # A server that runs whatever arrives at once: no load piles up, and every request is served alike.
+        self.server.step = 0.004
+        self.open_protocol(24)
+        found = self.measure()
+        loop = found["open_loop"]
+        self.assertEqual((loop["status"], loop["judged"], loop["requests"], loop["decode"]),
+                         ("measured", False, 24, "sampled"))
+        self.assertEqual(list(loop["rates"]), ["0.5", "0.9", "1.5"])
+        best = max(found["levels"].values(), key=lambda level: level["aggregate_tps"])
+        self.assertEqual(loop["capacity_tps"], best["aggregate_tps"])
+        self.assertAlmostEqual(loop["capacity_rps"], best["aggregate_tps"] / 12)   # the cases' 12-token requests
+        for load, rate in loop["rates"].items():
+            with self.subTest(load=load):
+                self.assertEqual((rate["requests"], rate["completed"], rate["failed"]), (24, 24, 0))
+                self.assertAlmostEqual(rate["offered_rps"], float(load) * loop["capacity_rps"])
+                for name in ("ttft_ms", "inter_token_ms", "latency_ms"):
+                    found_at = [rate[name][key] for key in ("p50", "p90", "p95", "p99")]
+                    self.assertEqual(found_at, sorted(found_at))
+                    self.assertGreater(found_at[0], 0)
+                self.assertGreater(rate["throughput_tps"], 0)
+                self.assertIs(rate["overloaded"], False)
+                self.assertGreater(rate["fairness"], 0.8)
+                self.assertLess(rate["send_lag_ms_max"], 250)   # the load kept its schedule
+        # More offered, more served: this server has room at every load.
+        self.assertGreater(loop["rates"]["1.5"]["completed_rps"], loop["rates"]["0.5"]["completed_rps"])
+        # The levels and the gate are what they are without it.
+        self.assertEqual(self.gate(found)["state"], "pass")
+        self.assertEqual(self.gate({k: v for k, v in found.items() if k != "open_loop"}), self.gate(found))
+        text = "\n".join(status._render_concurrency(status._concurrency_kpi(
+            {"concurrency": found, "engine": {}})))
+        self.assertIn("open loop (reported, not judged): Poisson arrivals, 24 sampled requests a load", text)
+        self.assertIn("1.5x (", text)
+        self.assertIn("kept up", text)
+
+    def test_the_open_loop_shows_the_overload_of_a_queueing_server_that_closed_loops_cannot(self):
+        # One request at a time behind a card that says four. Its closed loops never hold more than their clients in
+        # flight, however slow it is: each client waits for its reply. Arrivals that do not wait pile up above its
+        # capacity, and every request waits longer than the one before.
+        self.server.serial, self.server.step = True, 0.003
+        self.open_protocol(32)
+        found = self.measure()
+        self.assertTrue(all(level["peak_concurrency"] <= 4 and level["qualified"]
+                            for level in found["levels"].values()))
+        loop = found["open_loop"]
+        below, above = loop["rates"]["0.5"], loop["rates"]["1.5"]
+        self.assertIs(above["overloaded"], True, above)
+        self.assertIs(below["overloaded"], False, below)
+        self.assertGreater(above["in_flight_peak"], 4)                      # more waiting than any closed loop held
+        self.assertGreater(above["in_flight_end"], below["in_flight_end"])
+        self.assertGreater(above["queue_growth_share"], 0.1)
+        self.assertGreater(above["latency_growth"], 1.5)
+        self.assertGreater(above["ttft_ms"]["p99"], 4 * below["ttft_ms"]["p50"])
+        self.assertGreater(above["ttft_ms"]["p99"], above["ttft_ms"]["p50"])
+        # It completes no more than it can serve, whatever is offered.
+        self.assertLess(above["completed_rps"], 0.9 * above["offered_rps"])
+        self.assertEqual((above["completed"], above["failed"]), (32, 0))
+        text = "\n".join(status._render_concurrency(status._concurrency_kpi({"concurrency": found, "engine": {}})))
+        self.assertIn("overloaded: the queue kept growing", text)
+
+    def test_the_open_loop_fits_the_budget_and_needs_an_engine_that_sends_arrivals(self):
+        asked = []
+
+        def fits(name, seconds):
+            asked.append((name, seconds))
+            return name != "concurrency open loop@0.5"
+        self.open_protocol(16)
+        loop = self.measure(fits=fits)["open_loop"]
+        self.assertEqual((list(loop["rates"]), list(loop["skipped"])), (["0.9", "1.5"], ["0.5"]))
+        priced = {name: seconds for name, seconds in asked if name.startswith("concurrency open loop")}
+        self.assertEqual(sorted(priced), ["concurrency open loop@0.5", "concurrency open loop@0.9",
+                                          "concurrency open loop@1.5"])
+        # A load below the capacity lasts as long as its arrivals, one above it as long as the server needs.
+        self.assertAlmostEqual(priced["concurrency open loop@0.5"], 16 / (0.5 * loop["capacity_rps"]))
+        self.assertAlmostEqual(priced["concurrency open loop@1.5"], 16 / loop["capacity_rps"])
+
+        class Closed:
+            """An engine with the closed loop alone (an adapter from before the open loop)."""
+            def __init__(self, engine):
+                self.engine, self.capacity, self.cohort = engine, engine.capacity, engine.cohort
+                self.sampling_fields = engine.sampling_fields
+        prepared = json.loads((self.data / "prepared.json").read_text())
+        engine, info = self.engine()
+        serial = {"speed": {"cases": {"chat": self.speed_reply("chat", prepare.token_ids(Text(), REPLY[:12]))}}}
+        found = concurrency.run_concurrency(Closed(engine), info, prepared, self.protocol, serial, 4096, lambda m: None)
+        self.assertEqual(found["open_loop"]["status"], "unmeasured")
+        self.assertIn("sends no open-loop arrivals", found["open_loop"]["reason"])
+        self.assertEqual(list(found["levels"]), ["1", "2", "4"])
 
     def test_batched_ceiling_terms(self):
         self.assertAlmostEqual(batched.touched(64, 8, 1), 0.125)

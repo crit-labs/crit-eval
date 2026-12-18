@@ -107,16 +107,32 @@ def send(engine, request):
     return tokens, sample, None
 
 
+def _together(requests):
+    """Whether requests sent at once are sampled (all greedy or all sampled; free decoding, nothing else asked)."""
+    sampled = {r["sampling"] is not None for r in requests}
+    if len(sampled) > 1:
+        raise ValueError("a cohort's requests are all greedy or all sampled")
+    if any(r["decode"] != "free" or r["continuation"] is not None or r["logprobs"] or r["prompt_cache"]
+           or r["thinking_tokens"] for r in requests):
+        raise ValueError("a cohort sends free decoding without log-probabilities, prompt cache or reasoning budget")
+    return sampled == {True}
+
+
+def send_arrivals(engine, requests, offsets):
+    """One open-loop rate on an engine's arrivals: request i sent offsets[i] seconds after the start, each its own
+    prompt, output tokens and sampling (greedy where it has none; all greedy or all sampled)."""
+    sampled = _together(requests)
+    prompts, lengths = [r["prompt_ids"] for r in requests], [r["output_tokens"] for r in requests]
+    if sampled:
+        return engine.arrivals(prompts, lengths, list(offsets), [r["sampling"] for r in requests])
+    return engine.arrivals(prompts, lengths, list(offsets))
+
+
 def send_cohort(engine, requests):
     """One closed-loop level of requests (requests[c] client c's, in order) on an engine's cohort: each request's
     prompt, output tokens and sampling (greedy where it has none). The requests of a level are all greedy or all
     sampled."""
-    sampled = {r["sampling"] is not None for row in requests for r in row}
-    if len(sampled) > 1:
-        raise ValueError("a cohort's requests are all greedy or all sampled")
-    if any(r["decode"] != "free" or r["continuation"] is not None or r["logprobs"] or r["prompt_cache"]
-           or r["thinking_tokens"] for row in requests for r in row):
-        raise ValueError("a cohort sends free decoding without log-probabilities, prompt cache or reasoning budget")
+    sampled = {_together([r for row in requests for r in row])}
     prompts = [[r["prompt_ids"] for r in row] for row in requests]
     lengths = {r["output_tokens"] for row in requests for r in row}
     # One length for every request is the cohort's int; per-request lengths are max_new_tokens[c][r].

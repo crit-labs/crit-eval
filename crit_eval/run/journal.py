@@ -28,9 +28,9 @@ from pathlib import Path
 JOURNAL = "crit-eval-journal-v1"
 SUFFIX = ".journal.jsonl"
 # Request methods of an engine (docs/ADAPTER.md) the journal records; every other attribute is the engine's own. A
-# served engine's capacity and cohort (the concurrency part, crit_eval.run.concurrency) are each one line.
-METHODS = ("generate", "generate_plain", "generate_sampled", "replay", "score", "reply", "capacity", "cohort", "loads",
-           "device_free_bytes", "telemetry")
+# served engine's capacity, cohort and arrivals (the concurrency part, crit_eval.run.concurrency) are each one line.
+METHODS = ("generate", "generate_plain", "generate_sampled", "replay", "score", "reply", "capacity", "cohort",
+           "arrivals", "generate_images", "loads", "device_free_bytes", "telemetry")
 # Engine attributes Eval reads besides its requests, kept with the engine's open line so a replayed engine answers
 # them without loading: the sampling fields it applies (sampled requests ask them before every sampled part).
 ATTRIBUTES = ("sampling_fields",)
@@ -301,7 +301,7 @@ class Journal:
         live_kwargs = {k: recorder(v) if callable(v) else v for k, v in kwargs.items()}
         line = {"event": "call", "engine": engine.index, "engine_key": engine.key, "method": method,
                 "inputs_sha256": inputs_sha, "prompt_tokens": len(args[0]) if args and isinstance(args[0], list)
-                and not any(isinstance(t, list) for t in args[0]) else None, "deliveries": deliveries}
+                and not any(isinstance(t, (list, dict)) for t in args[0]) else None, "deliveries": deliveries}
         deadline = getattr(real, "deadline", None)
         seen = [len(getattr(deadline, name, ())) for name in ("prefills", "decodes")]
         try:

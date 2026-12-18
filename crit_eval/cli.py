@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 
 # runner.PARTS, kept here so parsing imports nothing else.
-PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency")
+PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency",
+         "images")
 # The quality modes and the default, defined once (crit_eval.quality.fixed imports nothing outside the standard library).
 from .quality.fixed import (DEFAULT_EXACTNESS, DEFAULT_QUALITY_MODE, EXACTNESS_SETTINGS, QUALITY_MODES,  # noqa: E402
                             SPECULATIVE_MATCH)
@@ -103,7 +104,8 @@ def main(argv=None):
                      help="Run only these parts (repeatable); default is all. context: the long-context curve and "
                           "retrieval up to the required context and the speed cases again at a lower context; "
                           "history: the same requests on the fresh engine and after every other part; "
-                          "concurrency: closed-loop clients on a served engine that runs several requests at once")
+                          "concurrency: closed-loop clients on a served engine that runs several requests at once; "
+                          "images: prompts with an image on an engine that takes images, after everything else")
     run.add_argument("--repetitions", type=int, help="Override the protocol's measured repetitions")
     run.add_argument("--warmups", type=int, help="Override the protocol's warmup runs")
     run.add_argument("--label", help="Name shown in comparisons")

@@ -9,6 +9,48 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-18
+
+### Overview
+
+crit-eval 0.10.2 releases protocol crit-eval-v0.10.2, in the 0.10 series: no score, gate, goal or stage choice
+changes, and its results compare with crit-eval-v0.10.0 ones. Two parts are new, both reported and never judged. The
+concurrency part ends with an open loop: requests sent at seeded Poisson arrival times at 0.5, 0.9 and 1.5 times the
+capacity the levels measured, each load reporting its throughput, latency percentiles, requests in flight, whether
+it overloaded the server and its fairness across requests. An engine that takes images (a served one whose model
+card declares `chat-images-v1`) is sent three images Eval makes itself and reports what each adds to the prompt, its
+first token and decode speed, and whether the reply follows the image. A result measured before has no
+`concurrency.open_loop` and no `images`, which `status` and `compare` read as absent. crit-eval 0.10.2 ships with
+crit 0.31.0.
+
+### Added
+
+- The concurrency part's open loop (`concurrency.open_loop`, protocol `concurrency.open_loop`; reported, never
+  judged). The levels are closed loops, which cannot overload a server: each client waits for its reply. After the
+  last level, requests are now sent at seeded Poisson arrival times, whatever the server is doing, at 0.5, 0.9 and
+  1.5 times the capacity the levels measured (the best qualified aggregate over the requests' mean output tokens).
+  Each load reports the requests and tokens completed a second, the first token, the gap between tokens and the time
+  in the system at P50, P90, P95 and P99 (counted from each request's arrival time), the requests in flight and
+  their growth, whether the load overloaded the server, and Jain's fairness index across the requests. A load is
+  priced inside a staged run's budget as the levels are and is one journal line. Engines send it through a new
+  adapter method beside `cohort`, `arrivals(prompts, max_new_tokens, offsets, sampling=None)`; a served engine has
+  it, and an engine without it has the open loop unmeasured with the reason (docs/MEASUREMENTS.md, Open loop).
+  A run takes longer by the three loads: about the time of two to three sampled runs of the capacity level.
+- Image cases (`images`, protocol `images`, the new part `--only images`; reported, never judged). An engine that
+  takes images, a served one whose model card declares `chat-images-v1`, is sent three images Eval makes itself
+  (seeded flat cells as unfiltered 8-bit PNGs of 224 x 224, 896 x 320 and 1024 x 1024 pixels, no file shipped and no
+  picture library needed) beside one text: each image, the same image again and another of its size, 32 greedy
+  output tokens each, after the text alone. Per case the result holds the prompt tokens the image adds, the time
+  to first token and decode speed with it, whether the same image repeats its reply and whether another image
+  changes it (`reads_image` over the cases: an engine that accepts images and answers from the text alone has it
+  false); a case the engine refuses is failed with the reason. They are the run's last requests, after the
+  concurrency part, so no existing figure, gate or history check sees them, and an engine that takes no images is
+  sent nothing: its result gains only `images: {status: unmeasured, reason}`. The adapter method is
+  `generate_images(messages, max_new_tokens, on_tokens)`, one journal line a request; `status` prints one line.
+  A run on an engine with images takes ten short requests longer, outside a staged run's budget estimate. Core's
+  in-process adapter (`--package`) has no `generate_images` yet: measure such a package through `crit serve` and
+  `--url` (docs/MEASUREMENTS.md, Images).
+
 ## [0.10.1] - 2026-12-14
 
 ### Overview

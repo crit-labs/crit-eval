@@ -66,7 +66,13 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   clients with each level's aggregate tokens per second against its batched ceiling, its first tokens, its
   per-request decode, whether its replies equal the serial ones and its requests ran together (the concurrency
   gate), and its speedup over one client's beside the cost model's expectation for the engine's placement
-  (reported, not judged; [concurrency](MEASUREMENTS.md#concurrency)).
+  (reported, not judged; [concurrency](MEASUREMENTS.md#concurrency)), then an [open loop](MEASUREMENTS.md#open-loop)
+  of Poisson arrivals below, near and above that capacity: first-token and inter-token percentiles, queue growth,
+  overload and fairness (reported, never judged).
+- **Images:** an engine that takes images (a served one declaring `chat-images-v1`) gets three
+  [image cases](MEASUREMENTS.md#images) as its last requests, with images Eval makes itself: the prompt tokens an
+  image becomes, the first token and decode with it, and whether the reply changes with the image (reported, never
+  judged; any other engine is sent nothing).
 
 ## Package layout
 
@@ -433,7 +439,10 @@ crit-eval 0.8.1 kept `crit-eval-v0.8.1` (no release kept `crit-eval-v0.8.0`); th
 part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`);
 the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept; the changes since
 ran under `crit-eval-v0.10.0`, which starts a new series (exactness is a setting of its own, strict by default, and
-judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 kept and 0.10.1 keeps.
+judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 and 0.10.1 kept;
+the changes since ran under `crit-eval-v0.10.2`, in the 0.10 series (the concurrency part's open loop and the image
+cases, both reported and never judged: no score moves, and its results compare with `crit-eval-v0.10.0` ones), which
+crit-eval 0.10.2 keeps.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)

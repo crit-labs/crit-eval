@@ -554,6 +554,7 @@ PROTOCOLS = {
     "crit-eval-v0.9.0": "4f5a69f495b56c277c2c49b203119cbd7100c22efa62b3d5c9d6a57c64378bbb",  # release 0.9.0: every request built from its case's one definition; the 16-bit baseline and canaries reported
     "crit-eval-v0.9.1": "d02d72fe8e906865b3896b1235d64e60f66def79c3ea208476791ba3f80109ca",  # release 0.9.1: an engine that computes on the host is measured on a quiet host (host_quiet)
     "crit-eval-v0.10.0": "04cfff4003f55029ded90755029cd37c6413a4507a9d8b45e674d1de0d49ce6e",  # release 0.10.0: the exactness setting strict | relaxed; speculative_match
+    "crit-eval-v0.10.2": "dd67c7cc871e8e46092e2e3e12ac0f8a74cd2454b070be7a2ae07f62fa1329e3",  # release 0.10.2: the open loop and image cases, reported
 }
 
 
