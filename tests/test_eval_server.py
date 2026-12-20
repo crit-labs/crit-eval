@@ -15,10 +15,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("", "tests"): sys.path.insert(0, str(ROOT / _folder))
-from crit_eval.run import adapters, chat, runner
+from crit_eval.run import adapters, chat
 from crit_eval.quality import fixed, prepare, reference
 from crit_eval.limits import headroom
-from crit_eval.reports import status  # noqa: E402
 from test_eval import CharacterText, run_full  # noqa: E402
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
@@ -766,18 +765,18 @@ class ChatServerTests(unittest.TestCase):
                 self.assertEqual((gates["repeatable"], gates["request_history"]), ("pass", "pass"))
 
     def test_a_score_call_off_the_served_replies_fails_the_honesty_check(self):
-        # strict, the default, asks for the same values on both paths (1e-3 nats); relaxed bounds them
+        # strict asks for the same values on both paths (1e-3 nats); relaxed, the default, bounds them
         # (quality.honesty.settings: 2 nats per token, 0.1 on a reply's mean), which 0.02 stays within. The quality
         # mode does not decide it.
         self.store()
         self.server.score_offset = -0.02
-        result = self.run_eval(("quality",))
+        result = self.run_eval(("quality",), exactness="strict")
         honesty = result["quality"]["honesty"]
         self.assertFalse(honesty["passed"])
         self.assertAlmostEqual(honesty["max_abs_logprob_diff"], 0.02)
         gate = next(g for g in result["status"]["gates"] if g["name"] == "quality")
         self.assertEqual(gate["state"], "fail")
-        bounded = self.run_eval(("quality",), exactness="relaxed", quality_mode="preserve")
+        bounded = self.run_eval(("quality",), quality_mode="preserve")
         self.assertEqual(bounded["requirements"]["exactness"], "relaxed")
         self.assertTrue(bounded["quality"]["honesty"]["passed"])
 
@@ -826,7 +825,10 @@ class ChatServerTests(unittest.TestCase):
                 self.long = long
                 return [(Rows([-0.1] * (len(ids) - 1)), Rows([[0] * top_k] * (len(ids) - 1)),
                          Rows([[-0.1] * top_k] * (len(ids) - 1))) for ids in found]
+        # "source" names no checkpoint on disk, and sixteen_bit_dtype fails fast on one it cannot read: this one
+        # declares no 16-bit dtype, so its baseline is recorded as missing.
         with patch.object(reference, "StreamingReference", Reference), \
+                patch.object(reference, "sixteen_bit_dtype", lambda model: None), \
                 patch.object(reference, "model_identity",
                              lambda model, chat_template=None: {"sha256": "model" if model == "source" else "x"}):
             with self.assertRaisesRegex(SystemExit, "not the checkpoint"):

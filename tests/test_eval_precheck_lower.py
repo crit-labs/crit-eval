@@ -80,6 +80,42 @@ class LowerContextTests(unittest.TestCase):
         self.assertEqual(len(found["cases"]["a"]["samples"]), precheck.LOWER_SAMPLES)
         self.assertEqual(found["cases"]["a"]["decode_tps"], 13.0)   # the median of 12, 13, 14
 
+    def test_a_reopened_engine_still_climbing_gets_the_certified_rounds_warm_ups(self):
+        # After a same-host reopen decode climbs 60, 80, 100, 101, 101: with the protocol's steady-state rule the
+        # case is timed once it settles, as the certified round times it, and says how many warm-ups it took.
+        speeds = iter([60.0, 80.0, 100.0, 101.0, 101.0, 101.0, 101.0])
+
+        def timed(engine, prompt, output_tokens, **options):
+            return None, {"decode_tps": next(speeds), "ttft_ms": 5.0, "request_ms": 500.0, "output_tokens": 64}
+        rule = {"tolerance": 0.1, "max_warmup_runs": 4, "max_warmup_tokens": 1024, "max_warmup_requests": 16}
+        with patch.object(requests, "timed_generate", timed):
+            found = precheck.speed_samples(None, [{"id": "a", "prompt_ids": [1, 2], "output_tokens": 4}], rule=rule)
+        row = found["cases"]["a"]
+        self.assertEqual(row["warmups"], 3)
+        self.assertEqual([s["decode_tps"] for s in row["samples"]], [101.0, 101.0, 101.0])
+
+    def test_slower_while_still_settling_is_unverified_and_slower_once_settled_fails_naming_it(self):
+        high = {"cases": {"agent": case([117, 118, 117], [900] * 3)}}
+        # Still climbing on every sample past the warm-ups: the reopen's warm-up, not the context's cost
+        climbing = {"cases": {"agent": {**case([100, 103, 106], [900] * 3), "warmups": 5}}}
+        item = precheck.lower_item(high, climbing, 49152, SETTINGS)
+        self.assertEqual(item["state"], "unverified", item)
+        self.assertIn("slower while it is still settling after the reopen", item["detail"])
+        self.assertIn("the reopened engine's warm-up, not a lower context's cost", item["detail"])
+        self.assertNotIn("settled_after", item)
+        # Settled after two more warm-ups, and still slower: a genuinely slower reopened engine or context
+        settled = {"cases": {"agent": {**case([96, 95, 96], [900] * 3), "warmups": 3}}}
+        item = precheck.lower_item(high, settled, 49152, SETTINGS)
+        self.assertEqual(item["state"], "failed", item)
+        self.assertIn("slower once settled after 2 more warm-up requests", item["detail"])
+        self.assertEqual(item["settled_after"], {"agent": 2})
+        # Settled and as fast: passes, and says the reopened engine needed the warm-ups
+        item = precheck.lower_item(high, {"cases": {"agent": {**case([117, 117, 118], [900] * 3), "warmups": 3}}},
+                                   49152, SETTINGS)
+        self.assertEqual(item["state"], "passed", item)
+        self.assertIn("settled after more warm-up requests (as the certified round warms a case): agent 2",
+                      item["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

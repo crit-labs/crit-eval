@@ -92,7 +92,9 @@ and `agent-long` (`prefill_cases`). The **TTFT score** is the geometric mean of 
 every case, where short prompts expose fixed costs.
 
 A speed case whose fixed conversation, rendered by the model's own chat template, is longer than the case's prompt
-tokens cannot be built for that model (`unmeasurable_cases`). Prepare records it under `speed_unmeasurable` with the
+tokens, or whose whole document is too few tokens under the model's tokenizer to fill them (GLM-5.3-Flash writes
+`agent-long`'s conversation in 11,756 tokens and its document in 1,978, short of 14,336), cannot be built for that
+model (`unmeasurable_cases`). Prepare records it under `speed_unmeasurable` with the
 reason, and the decode, prefill and TTFT scores aggregate over the cases left. Such a result is **partial**: `status`
 says so on its first line (`PARTIAL:` and the cases), its status JSON carries `partial`, and no baseline change is
 computed between results scored over different case sets.
@@ -757,8 +759,8 @@ quantizations of a model, or the same format from two publishers, are different 
 
 ## Exactness setting
 
-A run judges in one exactness setting, `crit eval run --exactness strict|relaxed` (`strict` by default),
-recorded in `requirements.exactness` (protocol `exactness`). It is crit Core's setting of the same name, and it
+A run judges in one exactness setting, `crit eval run --exactness strict|relaxed` (`relaxed` by default;
+`strict` through `crit-eval-v0.10.2`), recorded in `requirements.exactness` (protocol `exactness`). It is crit Core's setting of the same name, and it
 is independent of the [quality mode](#quality): the mode says how far the output may drift from the
 checkpoint, the setting what the engine's rows promise. Precision is part of exactness: a prompt row computed
 with other operands than the decode row of the same token (FP8 prompt projections, a chunked prompt

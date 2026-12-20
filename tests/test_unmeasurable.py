@@ -17,6 +17,17 @@ class UnmeasurableTests(unittest.TestCase):
     def test_an_overflowing_frame_is_its_own_error(self):
         self.assertTrue(issubclass(prepare.FrameOverflow, ValueError))
 
+    def test_a_document_too_short_for_the_budget_is_unmeasurable(self):
+        from unittest import mock
+        case = {"id": "agent-long", "prompt_tokens": 100, "document": "agent/reference.py.txt",
+                "messages": [{"role": "user", "content": "{document}"}]}
+        with mock.patch.object(prepare, "document_frame", return_value=([1] * 40, [2] * 10)), \
+                mock.patch.object(prepare, "piece_ids", return_value=[3] * 30):
+            with self.assertRaises(prepare.FrameOverflow) as found:
+                prepare.speed_prompt(object(), case)
+        self.assertIn("30 tokens", str(found.exception))
+        self.assertIn("50", str(found.exception))
+
     def test_results_over_other_case_sets_do_not_compare(self):
         full = {"model_sha256": "m", "suite_sha256": "s", "protocol": "crit-eval-v0.8.0"}
         partial = {**full, "speed_unmeasurable": {"agent-long": "the template renders 15,884 tokens of 14,336"}}

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import math
 import os
 from pathlib import Path
@@ -495,6 +496,35 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(prepare.token_ids(Model(), Model().render(messages, tools)), ids)
         self.assertEqual(prepare.piece_ids(Model(), "ab"), [ord("a"), ord("b")])
 
+    def test_a_cut_whose_last_token_merges_with_the_template_after_it_is_the_servers_render(self):
+        # A tokenizer that writes ",\n" as one token: a document cut after a comma, before the template's newline,
+        # renders to one token fewer than head + cut + tail; the window starts later and the prompt is its render, at
+        # the case's length.
+        class Model(CharacterText):
+            class tokenizer:
+                @staticmethod
+                def encode(text, *, add_special_tokens, split_special_tokens=None):
+                    return [0x2C0A if part == ",\n" else ord(part) for part in re.findall(r",\n|.|\n", text, re.S)]
+
+                @staticmethod
+                def decode(ids):
+                    return "".join(",\n" if i == 0x2C0A else chr(i) for i in ids)
+
+            def render(self, messages, tools=None, **variables):
+                return "".join(f"<{m['role']}>{m['content']}\n" for m in messages) + "<a>"
+        case = {"id": "long", "prompt_tokens": 400, "document": "long_document.txt",
+                "messages": [{"role": "user", "content": "Summarize.\n\n{document}"}]}
+        model = Model()
+        head, tail = prepare.document_frame(model, prepare.speed_messages(case, prepare.SENTINEL)[0])
+        document = prepare.piece_ids(model, (prepare.SUITE_DIR / case["document"]).read_text(encoding="utf-8"))
+        comma = document.index(ord(",")) + 1
+        case["prompt_tokens"] = len(head) + comma + len(tail)   # the frame's room ends right after a comma
+        self.assertEqual(len(prepare.token_ids(model, model.render(prepare.speed_messages(
+            case, model.tokenizer.decode(document[:comma]))[0]))), case["prompt_tokens"] - 1)   # one token short
+        ids, messages, tools = prepare.speed_prompt(model, case)
+        self.assertEqual(len(ids), case["prompt_tokens"])
+        self.assertEqual(prepare.token_ids(model, model.render(messages, tools)), ids)
+
     def test_agent_case_renders_tools_and_file_contents_and_fills_the_inline_document(self):
         seen = {}
 
@@ -555,6 +585,7 @@ PROTOCOLS = {
     "crit-eval-v0.9.1": "d02d72fe8e906865b3896b1235d64e60f66def79c3ea208476791ba3f80109ca",  # release 0.9.1: an engine that computes on the host is measured on a quiet host (host_quiet)
     "crit-eval-v0.10.0": "04cfff4003f55029ded90755029cd37c6413a4507a9d8b45e674d1de0d49ce6e",  # release 0.10.0: the exactness setting strict | relaxed; speculative_match
     "crit-eval-v0.10.2": "dd67c7cc871e8e46092e2e3e12ac0f8a74cd2454b070be7a2ae07f62fa1329e3",  # release 0.10.2: the open loop and image cases, reported
+    "crit-eval-v0.10.3": "28c48429130b5431a88f66cc7742ed67a24e3b31f02068ee26e7904bbd4221f9",  # release 0.10.3: relaxed is the default setting
 }
 
 
@@ -586,7 +617,13 @@ class ModelDescriptionTests(unittest.TestCase):
                 self.assertEqual(described["architectures"], ["Qwen3ForCausalLM"])
                 self.assertEqual(described["quantization"], {"quant_method": "modelopt", "group_size": 16})
                 self.assertNotIn(directory, json.dumps(described))
-        self.assertIsNone(prepare.model_description(Path(directory) / "missing"))
+            self.assertIsNone(prepare.model_description(Path(directory) / "missing"))   # not on this machine
+            broken = Path(directory) / "broken"
+            broken.mkdir()
+            (broken / "config.json").write_text("{not json")
+            from crit_core.model import ConfigError
+            with self.assertRaises(ConfigError):   # a model that is there but unreadable says why
+                prepare.model_description(broken)
 
 
 class ProtocolVersionTests(unittest.TestCase):
@@ -2401,7 +2438,7 @@ class RunFolderAdapterTests(unittest.TestCase):
 
 
 class StatusTests(unittest.TestCase):
-    def run_mock(self, directory, device, **config):
+    def run_mock(self, directory, device, exactness=None, **config):
         data = Path(directory)
         prepared = fixture(data)
         prepared["ceiling"] = {"matmul_flops_per_token": {"fp8": 1e8}, "attention_flops_per_pair": 0,
@@ -2410,17 +2447,18 @@ class StatusTests(unittest.TestCase):
         config = {"max_context": 128, "bytes_per_pass": 1e6,
                   "draft_bytes_per_step": 1e5, **config}
         return run_full(MOCK, "unused-model", data, data / "result.json", config, warmups=0, repetitions=2,
-                          log=lambda message: None, device=device)
+                          log=lambda message: None, device=device, **({"exactness": exactness} if exactness else {}))
 
     def test_status_reports_gates_kpis_and_missing_inputs_without_a_verdict(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = self.run_mock(directory, {"bandwidth_gbs": 1.0, "tflops": {"fp8": 1.0, "bf16": 1.0}})
+            result = self.run_mock(directory, {"bandwidth_gbs": 1.0, "tflops": {"fp8": 1.0, "bf16": 1.0}},
+                                   exactness="strict")
             current = result["status"]
             self.assertFalse({"verdict", "next"} & set(current))
             gates = {g["name"]: g["state"] for g in current["gates"]}
-            # The run is judged in the strict setting (the default), which requires the speculative match: a gate
-            # rather than a note; the mock states no exactness levels, so the exactness gate is left out (the checks
-            # hold it to the setting).
+            # The run is judged in the strict setting (named; relaxed is the default), which requires the
+            # speculative match: a gate rather than a note; the mock states no exactness levels, so the exactness gate
+            # is left out (the checks hold it to the setting).
             # The fixture's prepared data predates the held-out prompts: generality is unmeasured, not failed.
             # The fixture samples 12 tokens, fewer than the sampling check judges (SampledSpeedTests run it).
             self.assertEqual(gates, {"coverage": "pass", "repeatable": "pass", "request_history": "pass",
@@ -2507,8 +2545,16 @@ class StatusTests(unittest.TestCase):
             result = run_full(MOCK, "unused-model", data, data / "result.json", config, warmups=0, repetitions=2,
                                 log=lambda message: None, quality_budget=budget, speculative_match="reported")
             # crit eval reference judges the quality sets by the run's budget (QualityTests); a run that names no
-            # quality mode judges in speed, and one that names no exactness setting in strict, which judges the
-            # speculative match required whatever the run chose (protocol speculative_match.settings).
+            # quality mode judges in speed, and one that names no exactness setting in relaxed, which keeps the
+            # speculative match the run chose.
+            self.assertEqual(result["requirements"], {"quality_budget": budget, "exactness": "relaxed",
+                                                      "speculative_match": "reported", "quality_mode": "speed"})
+            self.assertNotIn("speculative_match", {g["name"] for g in result["status"]["gates"]})
+            # strict judges the speculative match required whatever the run chose (protocol
+            # speculative_match.settings).
+            result = run_full(MOCK, "unused-model", data, data / "strict.json", config, warmups=0, repetitions=2,
+                              log=lambda message: None, quality_budget=budget, speculative_match="reported",
+                              exactness="strict")
             self.assertEqual(result["requirements"], {"quality_budget": budget, "exactness": "strict",
                                                       "speculative_match": "required", "quality_mode": "speed"})
             gates = {g["name"]: g["state"] for g in result["status"]["gates"]}
@@ -3631,14 +3677,14 @@ class QualityTests(unittest.TestCase):
             return {"tokens": tokens, "logprobs": [r["logprob"] for r in rows], "top": [r["top"] for r in rows]}
 
     def measure(self, engine, thresholds=None, max_context=10_000, honesty_sets=("conversations", "long-600"),
-                spread=None, allowance=None):
+                spread=None, allowance=None, exactness=None):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
         protocol["quality"]["honesty"] = dict(protocol["quality"]["honesty"], sets=list(honesty_sets))
         thresholds = thresholds or protocol["quality"]["thresholds"]
         texts = self.texts()
         quality = quality_checks.run_quality(engine, {"max_context": max_context, "served": True}, {"quality": texts}, protocol,
                                      lambda message: None, self.reference(texts), thresholds, spread, mode="preserve",
-                                     allowance=allowance)
+                                     allowance=allowance, **({"exactness": exactness} if exactness else {}))
         result = {**MEASURED, "engine": {"speculative": False}, "quality": quality, "model_sha256": "m", "suite_sha256": "s",
                   "protocol": protocol["protocol"], "speed": speed_part({"a": {}})}
         return result, status.build(result, protocol)
@@ -3975,7 +4021,8 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(sets["conversations/prompt"]["kld_mean"], 0.0)
 
     def test_a_scoring_path_other_than_the_serving_path_fails_the_honesty_check(self):
-        result, current = self.measure(self.Engine(self, served_shift=-0.01))
+        # strict holds the paths to the honesty tolerance (relaxed, the default, bounds them looser)
+        result, current = self.measure(self.Engine(self, served_shift=-0.01), exactness="strict")
         honesty = result["quality"]["honesty"]
         self.assertFalse(honesty["passed"])
         self.assertAlmostEqual(honesty["max_abs_logprob_diff"], 0.01)
@@ -4169,8 +4216,8 @@ class LongPromptTests(unittest.TestCase):
         self.assertEqual(gates["repeatable"]["state"], "pass")
         self.assertEqual(gates["request_history"]["state"], "fail")
         self.assertIn("short differs at token 0", gates["request_history"]["detail"])
-        # A gate in every exactness setting, the default strict among them.
-        self.assertEqual(drifting["requirements"]["exactness"], "strict")
+        # A gate in every exactness setting, the default relaxed among them.
+        self.assertEqual(drifting["requirements"]["exactness"], "relaxed")
 
     def test_gates_of_parts_not_run_are_unmeasured(self):
         protocol = runner.load_json(runner.EVAL_DIR / "protocol.json")
@@ -4876,6 +4923,11 @@ class ReferenceTests(unittest.TestCase):
         for supplied in (mask, additive):
             got, _ = attention.chunked_attention(None, query, key, value, supplied)
             self.assertLess(float((got - expected).abs().max()), 1e-5)
+        # blocks of fewer rows where QUERY_BLOCK rows' scores would pass SCORE_BYTES: the same rows
+        from unittest import mock
+        with mock.patch.object(attention, "SCORE_BYTES", heads * length * 4 * 20):   # blocks of 20 rows
+            got, _ = attention.chunked_attention(None, query, key, value, mask)
+        self.assertLess(float((got - expected).abs().max()), 1e-5)
 
     def test_a_mixed_precision_checkpoint_decodes_each_matrix_with_its_own_config_group(self):
         # compressed-tensors' groups by targets (DeepSeek V4 W4A16-FP8): FP8 blocks for attention, listed first, and
@@ -4961,6 +5013,41 @@ class ReferenceTests(unittest.TestCase):
         ids = torch.randint(0, 128, (2 * attention.QUERY_BLOCK + 40,)).tolist()   # chunked blocks past the window
         with tempfile.TemporaryDirectory() as folder:
             self.assert_scores_like_the_model(model, folder, ids, attention.QUERY_BLOCK - 20)
+
+    @unittest.skipUnless(HAS_REFERENCE and importlib.util.find_spec("transformers.models.muse_glimmer"),
+                         "needs transformers with muse_glimmer")
+    def test_a_logit_multiplier_before_the_cap_scores_like_the_model(self):
+        # A multimodal checkpoint whose only generating class takes images: its head multiplies the logits by
+        # output_multiplier before the tanh cap, which the reference applies as it applies the head itself. Rotary
+        # positions on the sliding layers alone, a window shorter than the prompt.
+        import torch
+        from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+        torch.manual_seed(0)
+        text = dict(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=4,
+                    num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=8,
+                    max_position_embeddings=256, layer_rope_theta=[10000.0, 10000.0, 10000.0, 0],
+                    layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    final_logit_softcapping=3.0, output_multiplier=0.25, tie_word_embeddings=False, pad_token_id=0)
+        vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2,
+                      layer_types=["window_attention", "full_attention"])
+        model = MuseGlimmerForConditionalGeneration(MuseGlimmerConfig(
+            text_config=text, vision_config=vision, out_hidden_size=64, projector_hidden_size=32,
+            image_token_id=127, video_token_id=126))
+        with torch.no_grad():
+            model.lm_head.weight.mul_(20)   # logits large enough that the multiplier and the cap both count
+        from crit_eval.quality import attention
+        ids = torch.randint(1, 120, (2 * attention.QUERY_BLOCK + 40,)).tolist()
+        with tempfile.TemporaryDirectory() as folder:
+            self.assert_scores_like_the_model(model, folder, ids, attention.QUERY_BLOCK - 20)
+
+    def test_the_logit_multiplier_reads_the_config_keys_heads_scale_by(self):
+        from types import SimpleNamespace
+        from crit_eval.quality.reference import logit_multiplier
+        self.assertEqual(logit_multiplier(SimpleNamespace()), 1.0)
+        self.assertEqual(logit_multiplier(SimpleNamespace(output_multiplier=0.25)), 0.25)
+        self.assertEqual(logit_multiplier(SimpleNamespace(logit_scale=0.5)), 0.5)
+        self.assertEqual(logit_multiplier(SimpleNamespace(logits_scaling=4.0)), 0.25)
+        self.assertEqual(logit_multiplier(SimpleNamespace(output_multiplier=None, logits_scaling=0)), 1.0)
 
     @unittest.skipUnless(HAS_REFERENCE and importlib.util.find_spec("transformers.models.inkling2_loop"),
                          "needs transformers with inkling2_loop")
@@ -5217,9 +5304,9 @@ class HostLoadTest(unittest.TestCase):
 
     def test_unavailable_host_totals_are_not_reported_as_zero(self):
         process = ((10, 4, 7, 3, 1000), (10, 4, 7, 3, 1002))
-        for host in ((None, 102), (100, None), (None, None)):
-            with self.subTest(host=host):
-                self.assertIsNone(self.measure(host, process, (20, 22)))
+        for totals in ((None, 102), (100, None), (None, None)):
+            with self.subTest(host=totals):
+                self.assertIsNone(self.measure(totals, process, (20, 22)))
 
     def test_nonpositive_wall_interval_is_unavailable(self):
         process = ((10, 4, 7, 3, 1000), (10, 4, 7, 3, 1002))

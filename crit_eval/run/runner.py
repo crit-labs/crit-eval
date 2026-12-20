@@ -116,10 +116,10 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     `quality` part scores the quality texts through the engine's serving paths and judges every set's prefill and
     decode by these limits against the reference scores `crit eval reference` stored under the data.
     exactness (protocol exactness): the exactness setting the engine is judged in, independent of the quality mode.
-    "strict" (the default): an engine that states no levels is held to strict's (its prompt rows the bits of the same
-    token decoded): the honesty check at its tolerance, every output difference a failure; one that states levels
-    below strict fails the exactness gate. "relaxed": the honesty check bounded (quality.honesty.settings), output
-    differences that part at near-ties allowed (protocol forks). The result records it in requirements, and results
+    "relaxed" (the default): the honesty check bounded (quality.honesty.settings), output differences that part at
+    near-ties allowed (protocol forks). "strict": an engine that states no levels is held to strict's (its prompt rows
+    the bits of the same token decoded): the honesty check at its tolerance, every output difference a failure; one
+    that states levels below strict fails the exactness gate. The result records it in requirements, and results
     compare within one setting.
     speculative_match: "reported" (default) or "required" (any difference from plain greedy fails the
     speculative_match gate), in the relaxed setting; strict judges it required whatever is passed, and the result

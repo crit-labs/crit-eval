@@ -23,7 +23,7 @@ class SettingTests(unittest.TestCase):
     def test_the_protocol_names_the_settings_as_core_does(self):
         rule = PROTOCOL["exactness"]
         self.assertEqual((rule["settings"], rule["default"]), (list(fixed.EXACTNESS_SETTINGS), fixed.DEFAULT_EXACTNESS))
-        self.assertEqual(fixed.DEFAULT_EXACTNESS, "strict")
+        self.assertEqual(fixed.DEFAULT_EXACTNESS, "relaxed")
         self.assertEqual(PROTOCOL["forks"]["settings"], ["relaxed"])
         self.assertEqual(set(PROTOCOL["quality"]["honesty"]["settings"]), {"relaxed"})
         self.assertEqual(PROTOCOL["speculative_match"]["default"], "reported")

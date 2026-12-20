@@ -1,6 +1,7 @@
 """`crit-eval` command line (`crit eval` inside crit). Also runs as `python -m crit_eval` from a checkout."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -16,11 +17,11 @@ QUALITY_MODE_HELP = ("how much output drift from the checkpoint the engine may t
                      f"activations). {DEFAULT_QUALITY_MODE} (the default): a budget eight times "
                      "preserve's that only keeps out a broken engine; preserve: a budget that keeps the output close "
                      "to the checkpoint's. Exactness is --exactness, not the mode")
-EXACTNESS_HELP = (f"The exactness setting, independent of the quality mode. {DEFAULT_EXACTNESS} (the default): an "
-                  "engine's prompt rows keep the bits of the same token decoded, its decode rows don't depend on the "
-                  "batch, the honesty check holds them to 1e-3 nats and every output difference fails; relaxed: "
+EXACTNESS_HELP = (f"The exactness setting, independent of the quality mode (default {DEFAULT_EXACTNESS}). relaxed: "
                   "repeatable rows that may round differently (chunked prompts, lower-precision prompt operands), the "
-                  "honesty check bounded and output differences that part at near-ties allowed")
+                  "honesty check bounded and output differences that part at near-ties allowed; strict: an engine's "
+                  "prompt rows keep the bits of the same token decoded, its decode rows don't depend on the batch, the "
+                  "honesty check holds them to 1e-3 nats and every output difference fails")
 CHAT_TEMPLATE_HELP = ("Chat template (jinja) to render the prompts with, for a model that carries none (default: the "
                       "one crit ships for the model's family); it becomes part of the model's identity")
 
@@ -359,7 +360,17 @@ def main(argv=None):
     workbench.add_argument("--out", help="check and bench: the result JSON (default FOLDER/check.json, bench.json)")
     workbench.add_argument("--ncu", help="profile: Nsight Compute's ncu, to add its sections")
 
+    for command in (run, reference):
+        command.add_argument("--trust-remote-code", action="store_true",
+                             help="Score a model transformers has no modeling code for with the modeling code its "
+                                  "checkpoint ships (config.json's auto_map, Python files beside the weights, never "
+                                  "downloaded), which runs that code on this machine; as settings.toml's "
+                                  "trust_remote_code = true")
+
     args = parser.parse_args(argv)
+    if getattr(args, "trust_remote_code", False):
+        from .quality.checkpoints import REMOTE_CODE
+        os.environ[REMOTE_CODE] = "1"
     # An engine behind a server is the server's to load (crit serve holds the lock while it serves).
     if args.command in ENGINE_COMMANDS and not getattr(args, "url", None):
         from crit_core.machine import engine_lock

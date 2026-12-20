@@ -16,6 +16,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    # Pyflakes and the fail-fast rules (pyproject.toml's [tool.ruff.lint]), and every kept broad catch's reason.
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - name: Pyflakes and fail-fast rules
+        run: |
+          python -m pip install ruff==0.16.9
+          ruff check .
+          python -B tests/test_fail_fast.py
+
   tests:
     # crit-eval's own tests on the CPU, with the oldest and the newest Python it supports. No runner has a GPU: the
     # tests that need one skip.

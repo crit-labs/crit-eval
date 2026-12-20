@@ -134,31 +134,32 @@ STORE_FOLDER = re.compile(r"([A-Za-z0-9_.-]+?)--([A-Za-z0-9_.-]+)@([0-9a-f]{40})
 def model_description(model):
     """What a result names its model by, beside model_sha256: its name, the Hugging Face repository and revision
     when the path shows them (a hub cache, crit pull's engine store, or a folder named by its commit), its format,
-    architecture and quantization. No path is stored. None where the model cannot be read."""
+    architecture and quantization. No path is stored. None where no model is at the path (a run against a server
+    whose checkpoint is not on this machine: model_sha256 comes from the prepared data); a model that is there but
+    cannot be read raises with its cause."""
     from ..limits.schemes import quantization_of
-    try:
-        path = Path(model).resolve()
-        found = HUB_CACHE.search(path.as_posix())
-        if found:
-            name, repository, revision = found[2], f"{found[1]}/{found[2]}", found[3]
-        elif STORE_FOLDER.fullmatch(path.name):
-            stored = STORE_FOLDER.fullmatch(path.name)
-            name, repository, revision = stored[2], f"{stored[1]}/{stored[2]}", stored[3]
-        elif REVISION.fullmatch(path.name):
-            name, repository, revision = path.parent.name, None, path.name
-        else:
-            name, repository, revision = path.name, None, None
-        source = open_model(model)
-        config = source.config()
-        root = config.to_dict()
-        quantization = quantization_of(config)
-        return {"name": name, "repository": repository, "revision": revision, "format": source.format,
-                "architectures": root.get("architectures"), "model_type": root.get("model_type"),
-                "quantization": {key: quantization[key] for key in ("quant_method", "format", "bits", "group_size",
-                                                                     "weight_block_size", "fmt") if key in quantization}
-                or None}
-    except Exception:   # naming the model never fails a run
+    path = Path(model).resolve()
+    if not path.exists():
         return None
+    found = HUB_CACHE.search(path.as_posix())
+    if found:
+        name, repository, revision = found[2], f"{found[1]}/{found[2]}", found[3]
+    elif STORE_FOLDER.fullmatch(path.name):
+        stored = STORE_FOLDER.fullmatch(path.name)
+        name, repository, revision = stored[2], f"{stored[1]}/{stored[2]}", stored[3]
+    elif REVISION.fullmatch(path.name):
+        name, repository, revision = path.parent.name, None, path.name
+    else:
+        name, repository, revision = path.name, None, None
+    source = open_model(model)
+    config = source.config()
+    root = config.to_dict()
+    quantization = quantization_of(config)
+    return {"name": name, "repository": repository, "revision": revision, "format": source.format,
+            "architectures": root.get("architectures"), "model_type": root.get("model_type"),
+            "quantization": {key: quantization[key] for key in ("quant_method", "format", "bits", "group_size",
+                                                                 "weight_block_size", "fmt") if key in quantization}
+            or None}
 
 
 def suite_identity():
@@ -262,8 +263,13 @@ def with_document(messages, document):
 
 
 class FrameOverflow(ValueError):
-    """A speed case's fixed conversation renders past its prompt budget under the model's chat template: no room for
-    its document. The case is not measurable for that model (prepare records it in speed_unmeasurable)."""
+    """A speed case's prompt cannot be built at its length for the model: its fixed conversation renders past its
+    prompt budget under the model's chat template (no room for its document), or the model's tokenizer writes the
+    conversation and its document in so few tokens that the whole document does not fill the budget. The case is not
+    measurable for that model (prepare records it in speed_unmeasurable)."""
+
+
+CUT_SLACK = 8   # how many tokens into a long-context document its window may start to render to the prompt's length
 
 
 def speed_prompt(model, case):
@@ -282,10 +288,21 @@ def speed_prompt(model, case):
     if need <= 0:
         raise FrameOverflow(f"{case['id']}: its conversation renders to {len(head_ids) + len(tail_ids):,} tokens under "
                             f"this model's chat template, past the case's {case['prompt_tokens']:,}-token prompt")
-    if len(document_ids) < need:
-        raise ValueError(f"{case['id']}: document has {len(document_ids)} tokens, needs {need}")
-    return (head_ids + document_ids[:need] + tail_ids, with_document(messages, model.tokenizer.decode(document_ids[:need])),
-            tools)
+    if len(document_ids) < need:   # a tokenizer that writes the conversation in fewer tokens leaves more to fill
+        raise FrameOverflow(f"{case['id']}: its document is {len(document_ids):,} tokens under this model's tokenizer, "
+                            f"short of the {need:,} its conversation leaves of the case's "
+                            f"{case['prompt_tokens']:,}-token prompt")
+    # The prompt is what a server renders from the messages: the cut's last token may merge with the template's text
+    # after it (Glimmer's tokenizer writes ",\n" as one token), so head + cut + tail is not that render, and no cut
+    # ending there renders to the case's length. The document then starts a few tokens later: the first window of
+    # `need` tokens whose render holds the case's prompt tokens is the case's, its render the prompt.
+    for start in range(min(CUT_SLACK, len(document_ids) - need) + 1):
+        cut = with_document(messages, model.tokenizer.decode(document_ids[start:start + need]))
+        ids = token_ids(model, chat_text(model, cut, True, tools))
+        if len(ids) == case["prompt_tokens"]:
+            return ids, cut, tools
+    raise ValueError(f"{case['id']}: no window of {need} tokens within the first {CUT_SLACK} of its document renders "
+                     f"to its {case['prompt_tokens']:,}-token prompt under this model's chat template")
 
 
 def speed_case(model, case):
@@ -373,7 +390,7 @@ def token_strings(model, count):
     for token in range(count):
         try:
             text = model.tokenizer.decode([token])
-        except Exception:  # an id the tokenizer cannot decode
+        except Exception:  # noqa: BLE001 - an id the tokenizer cannot decode spells no answer
             text = None
         out.append(text if isinstance(text, str) and text.isascii() else None)
     return out

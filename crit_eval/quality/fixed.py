@@ -22,12 +22,12 @@ STORE = "reference"
 # budget that keeps the output close to the checkpoint's. The modes are crit Core's (crit_plugins.exactness), which every
 # engine and run states.
 # The mode a run judges in when it names none: Core's too.
-from crit_plugins.exactness import DEFAULT_QUALITY_MODE, QUALITY_MODES   # noqa: E402 - Core's, in every crit-core it takes
+from crit_plugins.exactness import DEFAULT_QUALITY_MODE, QUALITY_MODES   # noqa: E402, F401 - Core's, re-exported
 # The exactness settings a run judges in (protocol exactness), independent of the quality mode: strict, an engine's
 # prompt rows the bits of the same token decoded, every serving check without a tolerance; relaxed, the levels' floor,
 # the honesty check bounded and output forks at near-ties allowed. Core's (crit_plugins.exactness, from the crit-core
-# that carries the setting), which every engine's facts and every run state; strict where a run names none.
-from crit_plugins.exactness import DEFAULT_EXACTNESS, EXACTNESS_SETTINGS   # noqa: E402 - Core's
+# that carries the setting), which every engine's facts and every run state; relaxed where a run names none.
+from crit_plugins.exactness import DEFAULT_EXACTNESS, EXACTNESS_SETTINGS   # noqa: E402, F401 - Core's, re-exported
 # Whether a speculative engine's greedy output must equal plain greedy (protocol speculative_match).
 SPECULATIVE_MATCH = ("reported", "required")
 

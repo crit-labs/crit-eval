@@ -60,14 +60,14 @@ class _TransportFailure(Exception):
 def _transport_bytes(chunks):
     try:
         iterator = iter(chunks)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - a transport failure, with its type
         raise _TransportFailure(type(error).__name__) from None
     while True:
         try:
             value = next(iterator)
         except StopIteration:
             return
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - a transport failure, with its type
             raise _TransportFailure(type(error).__name__) from None
         yield value
 
@@ -183,7 +183,7 @@ def validate_completion(http_status: int, chunks: Iterable[bytes], *,
         errors.append(f"Transport failed: {error}")
     except (ValueError, UnicodeError, RecursionError) as error:
         errors.append(str(error))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - the outcome's error, with its type
         errors.append(f"Validation failed: {type(error).__name__}")
     if not done:
         errors.append("Missing DONE event")

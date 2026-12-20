@@ -679,7 +679,7 @@ class ChatEngine:
                     rows.append({"client": index, "index": position,
                                  **self._streamed(list(prompt), int(length), len(clients), epoch[0],
                                                   sampling[index][position] if sampling else None)})
-                except BaseException as error:   # Hung or a transport failure: the level stops with it
+                except BaseException as error:  # noqa: BLE001 - the level stops and raises it (failures)
                     failures.append(error)
                     return
         threads = [threading.Thread(target=client, args=(c, prompts), name=f"crit-eval-client-{c}", daemon=True)

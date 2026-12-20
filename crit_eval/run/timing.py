@@ -135,7 +135,7 @@ def engine_memory(engine):
         return None
     try:
         found = report() or {}
-    except Exception:   # a probe never fails the run
+    except Exception:  # noqa: BLE001 - a probe never fails the run
         return None
     memory = found.get("memory") if isinstance(found, dict) else None
     return memory if isinstance(memory, dict) else None
@@ -253,7 +253,7 @@ def _memory_note(elastic=False):
     from .host import device_memory
     try:
         found = device_memory()
-    except Exception:   # a probe never fails the run
+    except Exception:  # noqa: BLE001 - a probe never fails the run
         found = None
     if not found or found.get("free_bytes") is None:
         return ""

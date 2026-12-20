@@ -167,6 +167,11 @@ def _qwen4exp(gguf, config):
     return Qwen4ExpLayout(gguf, config)
 
 
+def _glm5next(gguf, config):
+    from .gguf_glm5next import Glm5NextLayout
+    return Glm5NextLayout(gguf, config)
+
+
 # GGUF general.architecture -> the inverse of the converter class that writes it.
 LAYOUTS = {
     "llama": LlamaLayout,
@@ -178,6 +183,7 @@ LAYOUTS = {
     "deepseek4": _deepseek4,
     "qwen4exp": _qwen4exp,
     "gemma4": _gemma4,
+    "glm5-next": _glm5next,
 }
 
 
@@ -285,6 +291,13 @@ class GgufCheckpoint:
 
     def has(self, key):
         return self._gguf_name(key) is not None or self.layout.compose(key, self.gguf.tensors) is not None
+
+    def presented(self, names):
+        """The Hugging Face names this GGUF holds of a model's parameter names `names` (under prefix()), and the
+        output head where it stores one: the names a checkpoint view of it finds the decoder and head among (it keeps
+        no list of its own; every name is mapped when read)."""
+        found = [self.prefix() + name for name in names if self.has(self.prefix() + name)]
+        return found + (["lm_head.weight"] if self.has("lm_head.weight") else [])
 
     def raw(self, key):
         """HF tensor `key` in FP32 with its Hugging Face layout (a squeezed GGUF kernel takes the shape back in

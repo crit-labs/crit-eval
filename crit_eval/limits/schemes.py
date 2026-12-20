@@ -49,6 +49,7 @@ limits are raised to twice what that pass costs).
 """
 import json
 import math
+from pathlib import Path
 
 from crit_core.model.schemes import (PRIMARY, RECOGNISERS, UNREAD, SchemeError, quantization_of,  # noqa: F401
                                      refuse_unread, stored)
@@ -102,17 +103,18 @@ def declares_activations(model):
     """Whether checkpoint folder `model` declares quantized input activations for a matrix, from its config and
     tensor headers alone (no torch): a compressed-tensors config group with input_activations, else (ModelOpt and
     others) a stored base.input_scale or base.input_global_scale. What a speed run asks of a checkpoint whose data
-    holds no allowance (protocol quality.allowance); False where the model cannot be read."""
-    try:
-        from crit_core.model import inspect_model, open_model
-        quantization = quantization_of(open_model(model).config())
-        if _method(quantization) == "compressed-tensors":
-            return any(isinstance(group, dict) and group.get("weights") and group.get("input_activations")
-                       for group in (quantization.get("config_groups") or {}).values())
-        return any(tensor.name.endswith((".input_scale", ".input_global_scale"))
-                   for shard in inspect_model(model, header_only=True).shards for tensor in shard.tensors)
-    except Exception:   # a model it cannot read: the run says nothing of an allowance
+    holds no allowance (protocol quality.allowance). False where no model is at the path (a checkpoint not on this
+    machine declares nothing here); a model that is there but cannot be read raises with its cause (crit_core.model's
+    ModelSourceError, a format's own error)."""
+    from crit_core.model import inspect_model, open_model
+    if not Path(model).exists():
         return False
+    quantization = quantization_of(open_model(model).config())
+    if _method(quantization) == "compressed-tensors":
+        return any(isinstance(group, dict) and group.get("weights") and group.get("input_activations")
+                   for group in (quantization.get("config_groups") or {}).values())
+    return any(tensor.name.endswith((".input_scale", ".input_global_scale"))
+               for shard in inspect_model(model, header_only=True).shards for tensor in shard.tensors)
 
 
 def _round_e2m1(magnitude):

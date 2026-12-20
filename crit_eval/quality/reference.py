@@ -87,7 +87,7 @@ from .fixed import STORE
 from ..limits.schemes import PRIMARY, SchemeError
 from .attention import CHUNKED, CHUNKED_SINKS, _sink_attention, chunked_attention, chunked_sink_attention
 from .checkpoints import (STAGE_LIMIT, TORCH_DTYPES, TensorCheckpoint, _Substituted, _stored_tensor, _text_config,
-                          open_checkpoint)
+                          HEAD_TAKEN_OUT, build_skeleton, open_checkpoint)
 from .prompt_state import (PROMPT_CHUNK, CacheUnsupported, PromptState, _Job, _OrderUnsafe, _Own, _Pass, _Prompt,
                            _StateMemory, _apply, _hidden, _shared_chunks, _state, _watched)
 
@@ -196,6 +196,63 @@ def torch_paths_on_cpu(model):
     return found
 
 
+# The most tokens a chunked recurrence of the modeling code runs in one call (recurrences_in_pieces).
+RECURRENCE_PIECE = 512
+
+
+def recurrences_in_pieces(model, tokens=RECURRENCE_PIECE):
+    """Run `model`'s chunked linear-attention recurrences on a long text in pieces of `tokens` (a multiple of their
+    chunk), each piece starting from the state the one before it ends in. transformers' torch forms materialise their
+    intra-chunk decays for every chunk of the call at once: Kimi delta attention's decay a key channel makes that
+    [heads][chunks][chunk][chunk][keys] in FP32, 17 GB for one 8192-token reference chunk of GLM-5.3-Flash, which a
+    device cannot allocate. Every chunk is computed as in one call (the decays are summed within a chunk, and the state
+    carried from one chunk to the next is the same), so the scores are unchanged. Wrapped: each function of a
+    transformers modeling module `model`'s modules come from whose parameters are query, ..., chunk_size,
+    initial_state and output_final_state (a [batch][tokens][...] layout, as chunk_kimi_delta_attention and
+    chunk_gated_delta_rule take), once per process. Returns the names wrapped."""
+    import functools
+    import inspect
+    import sys
+    import torch
+    found = []
+    for name in sorted({type(module).__module__ for module in model.modules()}):
+        source = sys.modules.get(name)
+        if source is None or not name.startswith("transformers."):
+            continue
+        for key, value in list(vars(source).items()):
+            if not inspect.isfunction(value) or getattr(value, "_crit_pieces", False):
+                continue
+            base = inspect.unwrap(value)
+            try:
+                parameters = list(inspect.signature(base).parameters)
+            except (TypeError, ValueError):
+                continue
+            if not parameters or parameters[0] != "query" or base.__module__ != name or \
+                    not {"chunk_size", "initial_state", "output_final_state"} <= set(parameters):
+                continue
+
+            def pieces(*args, _whole=value, _names=parameters, **kwargs):
+                bound = dict(zip(_names, args), **kwargs)
+                query = bound["query"]
+                chunk = int(bound.get("chunk_size") or 64)
+                piece = max(chunk, tokens // chunk * chunk)
+                length = query.shape[1] if isinstance(query, torch.Tensor) and query.dim() >= 3 else 0
+                if length <= piece:
+                    return _whole(*args, **kwargs)
+                wanted, state, outputs = bool(bound.get("output_final_state")), bound.get("initial_state"), []
+                for start in range(0, length, piece):
+                    part = {k: (v[:, start:start + piece] if isinstance(v, torch.Tensor) and v.dim() >= 2
+                                and v.shape[1] == length and k != "initial_state" else v) for k, v in bound.items()}
+                    out, state = _whole(**dict(part, initial_state=state, output_final_state=True))
+                    outputs.append(out)
+                return torch.cat(outputs, dim=1), (state if wanted else None)
+            pieces = functools.wraps(value)(pieces)
+            pieces._crit_pieces = True
+            setattr(source, key, pieces)
+            found.append(f"{name}.{key}")
+    return found
+
+
 @contextmanager
 def _meta_parameters():
     """Build modules with their parameters on the meta device and their buffers real: the checkpoint supplies
@@ -234,20 +291,15 @@ def sixteen_bit_dtype(model):
        checkpoint's converter wrote them from the model's own weights (stored_sixteen_bit);
     3. no 16-bit tensor stored, but quantized ones (a GGUF whose norms are F32 and every matrix a block type):
        bfloat16, the 16-bit dtype crit's engines compute in.
-    None where none applies (only 32- or 64-bit floats stored), or the checkpoint cannot be read."""
-    try:
-        from crit_core.model import open_model
-        source = open_model(model)
-        value = source.config().dtype
-    except Exception:   # a model it cannot read: no baseline, and the stored record says why
-        return None
+    None where none applies (only 32- or 64-bit floats stored). A checkpoint it cannot read raises with its cause: a
+    baseline recorded as "no 16-bit dtype declared" would misstate why it is missing."""
+    from crit_core.model import open_model
+    source = open_model(model)
+    value = source.config().dtype
     if value:
         value = str(value).removeprefix("torch.")
         return value if value in SIXTEEN_BITS else None
-    try:
-        return stored_sixteen_bit(source.weights.tensors.values())
-    except Exception:   # headers it cannot read: no baseline
-        return None
+    return stored_sixteen_bit(source.weights.tensors.values())
 
 
 # Stored tensor types (safetensors' and GGUF's names) of the floats that are not 16-bit: any other type a
@@ -550,7 +602,6 @@ class StreamingReference:
             setting = getattr(torch._C, "_accelerator_setAllocatorSettings", None) or \
                 torch.cuda.memory._set_allocator_settings
             setting("expandable_segments:True")
-        from transformers import AutoModel
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         self.torch, self.device = torch, device
@@ -560,7 +611,7 @@ class StreamingReference:
         self.config = _text_config(model)
         self.checkpoint = open_checkpoint(model, self.config)
         with _meta_parameters():
-            self.skeleton = AutoModel.from_config(self.config)
+            self.skeleton = build_skeleton(self.config)
         if self.dtype is not None:
             # The skeleton's (meta) parameters in the dtype, as from_pretrained(dtype=...) builds them: a module that
             # follows its weight's dtype (an embedding's scale) computes in it.
@@ -583,6 +634,8 @@ class StreamingReference:
         # Layers run on CPU tensors (a reference on the CPU) keep the modeling code's torch functions where an installed
         # package's device kernels would take them (torch_paths_on_cpu).
         torch_paths_on_cpu(self.skeleton)
+        # A long text's chunked recurrences run in pieces whose intra-chunk decays fit the device (recurrences_in_pieces).
+        recurrences_in_pieces(self.skeleton)
         # The buffers each decoder layer computes when built (rotary frequencies a layer holds itself, as attention
         # compressors do): a used layer is released to meta, and its next load puts them back (_restore).
         self.built = [{name: buffer for name, buffer in layer.named_buffers() if not buffer.is_meta}
@@ -594,7 +647,9 @@ class StreamingReference:
         # original layout); a GGUF is presented under its own prefix.
         from crit_core.model import open_model
         from crit_models.checkpoint import CheckpointView
-        self.view = CheckpointView(open_model(model).config(), list(self.checkpoint.where))
+        stored = (list(self.checkpoint.where) if hasattr(self.checkpoint, "where")
+                  else self.checkpoint.presented(self.names))   # a GGUF: the names it presents, read lazily
+        self.view = CheckpointView(open_model(model).config(), stored)
         anchor = decoder_anchor(self.names)
         stored = self._key("layers.0." + anchor, "")
         self.anchor = stored.split("layers.0.", 1)[1] if "layers.0." in stored else anchor
@@ -793,7 +848,12 @@ class StreamingReference:
             tensor = self._convert(name, self.device)
         else:
             key = self._key(name)
-            if name.rsplit(".", 1)[-1] == "weight" and key.endswith(".weight"):   # a matrix in any stored layout
+            if (name.rsplit(".", 1)[-1] == "weight" and key.endswith(".weight") and not value.is_floating_point()
+                    and self.checkpoint.has(key) and tuple(self.checkpoint.header(key).shape) == tuple(value.shape)):
+                # Modeling code that holds a matrix in its stored codes and decodes them itself (a checkpoint's own
+                # code, own_modeling_code): the codes as stored.
+                tensor = self.checkpoint.raw(key).to(self.device).to(value.dtype)
+            elif name.rsplit(".", 1)[-1] == "weight" and key.endswith(".weight"):   # a matrix in any stored layout
                 tensor = self.checkpoint.dense(key[: -len(".weight")], self.device)
             elif self.checkpoint.has(key) or isinstance(value, self.torch.nn.Parameter):
                 tensor = self.checkpoint.raw(key).to(self.device)
@@ -1263,7 +1323,7 @@ class StreamingReference:
                 handed.append(hidden)
                 if i == count - 1:
                     raise _Captured
-                return hidden
+                return self._returned(hidden)
             return forward
         try:
             self._forward(ids, stand_in, cache, use_cache)
@@ -1275,7 +1335,8 @@ class StreamingReference:
         """The model's own forward after its decoder layers (final norm, mixer) on the last layer's output. It runs
         without a cache: the tail acts on each position's hidden state, and a cache must not be advanced twice."""
         last = self._layer_count() - 1
-        out = self._forward(ids, lambda i: lambda *args, **kwargs: final if i == last else _hidden(args, kwargs)[1])
+        out = self._forward(ids, lambda i: lambda *args, **kwargs: self._returned(
+            final if i == last else _hidden(args, kwargs)[1]))
         return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
 
     def chained(self):
@@ -1290,7 +1351,36 @@ class StreamingReference:
                     self.chain = True
                 except _NotChained:
                     self.chain = False
+                except ValueError as exc:
+                    # the forward unpacks more from a layer than its hidden state (GLM-5.3-Flash's layers return the
+                    # indexer's picks beside it): the stand-ins return as many, the rest None, and the probe again
+                    found = re.search(r"not enough values to unpack \(expected (\d+), got 1\)", str(exc))
+                    if found is None or self.outputs:
+                        raise
+                    self.outputs = int(found[1]) - 1
+                    try:
+                        self._capture([0, 1])
+                        self.chain = True
+                    except _NotChained:
+                        self.chain = False
         return self.chain
+
+    outputs = 0   # what a decoder layer returns beside its hidden state, for the forward to unpack (chained)
+
+    def _returned(self, hidden):
+        """A stand-in layer's return: the hidden state, with None for each further output the forward unpacks."""
+        return (hidden,) + (None,) * self.outputs if self.outputs else hidden
+
+    def _kept(self, out):
+        """The hidden state of a decoder layer's output: its first where it returns more. The chained orders hand the
+        next layer what the forward handed it when captured, where the stand-ins returned None beside the hidden
+        state, so an output beside it is refused unless it is None too."""
+        if not (self.outputs and isinstance(out, tuple)):
+            return out
+        if any(extra is not None for extra in out[1:]):
+            raise SchemeError("a decoder layer returns more than its hidden state for the next one to read, which the "
+                              "layer-streamed orders do not hand on")
+        return out[0]
 
     def _called_margin(self):
         """The device bytes _called_texts keeps free: CALLED_FREE_SHARE of the device's memory (the host's on a CPU)."""
@@ -1405,6 +1495,8 @@ class StreamingReference:
                 **({"activations": "declared"} if self.declared else {}),
                 **({"dtype": str(self.dtype).removeprefix("torch.")} if self.dtype is not None else {}),
                 **({"canary": self.canary} if self.canary else {}),
+                # the head's logits multiplied before the cap (logit_multiplier): scores stored without it differ
+                **({"logit_multiplier": logit_multiplier(self.config)} if logit_multiplier(self.config) != 1.0 else {}),
                 **({} if self.chained() else {"layers": "called"}),
                 **({"forms": [f"{name}@{FORM_VERSIONS.get(name, 1)}" for name in self.forms]} if self.forms else {}),
                 # Only attention with sinks runs its long texts otherwise (chunked_sink_attention).
@@ -1470,7 +1562,7 @@ class StreamingReference:
                     kwargs = dict(kwargs, hidden_states=states[s])
                 if p.state is not None:
                     p.state.enter(index, self.device)
-                states[s] = self._skip(index, args, kwargs, layer(*args, **kwargs))
+                states[s] = self._kept(self._skip(index, args, kwargs, layer(*args, **kwargs)))
                 if p.state is not None:
                     p.state.leave(index, p.keep)
                 calls[index] = None
@@ -1539,7 +1631,7 @@ class StreamingReference:
         own.apply(state.cache)
         state.enter(index, self.device)
         with _watched(state.cache) as seen:
-            out = self._skip(index, args, kwargs, layer(*args, **kwargs))
+            out = self._kept(self._skip(index, args, kwargs, layer(*args, **kwargs)))
         if not own.held_by(state.cache, index):
             raise _OrderUnsafe("a decoder layer changes the cache's own state")
         early = sorted(j for j in seen if j != index and prompt.done[j] != job.chunk + (j < index))
@@ -1723,10 +1815,13 @@ class StreamingReference:
         else under a leading part of the decoder's prefix (a multimodal release's language_model.lm_head beside
         language_model.backbone.); where none is stored under those names, where transformers' renamings find it."""
         found = self.view.head_key(self.anchor)
+        if found is None and getattr(self.skeleton, HEAD_TAKEN_OUT, None):   # build_skeleton took it out of the model
+            found = self._key(getattr(self.skeleton, HEAD_TAKEN_OUT) + ".weight", "")
         return found if found is not None else self._key("lm_head.weight", "")
 
     def _head(self, valid_vocab):
-        """(the output head [valid_vocab, hidden] in FP32 on the device, the final logit soft-cap or None)."""
+        """(the output head [valid_vocab, hidden] in FP32 on the device, (the logits' multiplier, the final logit
+        soft-cap or None)): logit_multiplier's factor applies before the cap."""
         self.tables.clear()
         stored = self._head_key()
         tied = not _stored_tensor(self.checkpoint, stored) and getattr(self.config, "tie_word_embeddings", False)
@@ -1740,13 +1835,14 @@ class StreamingReference:
             head = head.to(self.dtype).float()
         # The allowance's pass: the head's inputs quantized as the checkpoint declares for it (FP8 per token, typically).
         self.head_inputs = self._activations(base) if self.declared else None
-        return head, getattr(self.config, "final_logit_softcapping", None)
+        return head, (logit_multiplier(self.config), getattr(self.config, "final_logit_softcapping", None))
 
     def _text_rows(self, ids, pieces, outputs, head, cap, top_k, long, tail=True):
         """score_texts' rows of one text from its pieces' (consecutive chunks of ids) last layer outputs, through the
         model's tail (tail; else outputs are the forward's final hidden states) and head, SCORE_ROWS positions at a
-        time."""
+        time. cap: _head's (multiplier, soft-cap)."""
         torch = self.torch
+        multiplier, cap = cap
         targets, tops, values = [], [], []
         start = 0
         for piece, out in zip(pieces, outputs):
@@ -1760,6 +1856,8 @@ class StreamingReference:
                     from ..limits.schemes import quantize_activations
                     rows = quantize_activations(rows, *self.head_inputs)
                 logits = rows @ head.T
+                if multiplier != 1.0:
+                    logits = logits * multiplier
                 if cap:
                     logits = torch.tanh(logits / cap) * cap
                 logprobs = torch.log_softmax(logits.double(), dim=-1)
@@ -1770,6 +1868,21 @@ class StreamingReference:
                 values.append(top.values.cpu())
             start += len(piece)
         return torch.cat(targets), torch.cat(tops), torch.cat(values)
+
+
+def logit_multiplier(config):
+    """The factor a model's own head multiplies its logits by before any soft-cap, from the config keys transformers'
+    causal LMs read for it: output_multiplier and logit_scale multiply, logits_scaling divides; 1.0 where none is
+    set. The reference applies the head itself (build_skeleton drives the base model), so it applies this too."""
+    factor = 1.0
+    for key in ("output_multiplier", "logit_scale"):
+        value = getattr(config, key, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            factor *= float(value)
+    value = getattr(config, "logits_scaling", None)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+        factor /= float(value)
+    return factor
 
 
 def store_texts(reference, texts, top_k, valid_vocab, data, model_sha, log=print, check=lambda: None, spread=None,
