@@ -8,8 +8,9 @@ in the exactness setting relaxed), every quality text scored against the referen
 staged round judges the long texts only from stage 2 on), the device memory left after the load (resources), and,
 on an engine that can be opened again, the speed cases at a lower context against the required one (lower_context). Its verdicts are hints with the
 protocol's own rules, never a gate. The lower-context comparison is the certified gate's (long_context.compare_lower)
-on fewer samples: each case warmed once and timed LOWER_SAMPLES times at both contexts (after the reopen too), its
-tolerance the protocol's or the case's own run-to-run spread when that is larger, its first token the engine's own
+on fewer samples: each case warmed as the certified round warms it (protocol speed.steady_state: one warm-up, more
+while a request still moves away from the one before) and timed LOWER_SAMPLES times at both contexts (after the
+reopen too), its tolerance the protocol's or the case's own run-to-run spread when that is larger, its first token the engine's own
 time where it reports one at both. A case slower by more than that is a failure, unless its spread passes
 LOWER_SPREAD_MAX: so few samples then say nothing either way, and the item is unverified. Each item is {name, state,
 detail}, state passed, failed or unverified, as crit's serving checks report theirs."""
@@ -152,20 +153,28 @@ def history_item(engine, prepared, protocol, cases, fresh, served, exactness):
     return _item("precheck_history", "passed", "the replies part only at near-ties (protocol forks)")
 
 
-def speed_samples(engine, cases, samples=LOWER_SAMPLES):
+def speed_samples(engine, cases, samples=LOWER_SAMPLES, rule=None):
     """The speed cases as the certified gate's speed run reports them ({"cases": {id: {status, decode_tps, ttft_ms,
-    samples}}}), on fewer requests: each case warmed once, then timed `samples` times; its scores the medians."""
+    samples, warmups}}}), on fewer requests: each case warmed once, then timed `samples` times; its scores the
+    medians. With `rule` (protocol speed.steady_state) a request still moving away from the one before it stands as
+    one more warm-up, as the certified round warms a case (timing.settling), so an engine reopened in the same host
+    is judged at the speed it settles to; `warmups` counts the case's warm-up requests."""
     from ..reports import metrics
+    from .timing import settling
     found = {}
     for case in cases:
         request = case_request(case, "precheck")   # the case's own request, as the speed part sends it
-        send(engine, request)
-        timed = [send(engine, request)[1] for _ in range(samples)]
+        warm = [{**send(engine, request)[1], "warmup": True}]
+        first = send(engine, request)[1]
+        while settling(warm, first, rule):
+            warm.append({**first, "warmup": True})
+            first = send(engine, request)[1]
+        timed = [first] + [send(engine, request)[1] for _ in range(samples - 1)]
         decode = [s["decode_tps"] for s in timed if s.get("decode_tps")]
         ttft = [s["ttft_ms"] for s in timed if s.get("ttft_ms")]
         found[case["id"]] = {"status": "measured" if decode and ttft else "unmeasured", "samples": timed,
                              "decode_tps": metrics.median(decode) if decode else None,
-                             "ttft_ms": metrics.median(ttft) if ttft else None}
+                             "ttft_ms": metrics.median(ttft) if ttft else None, "warmups": len(warm)}
     return {"cases": found}
 
 
@@ -187,7 +196,11 @@ def lower_item(at_required, at_lower, lower, settings):
     LOWER_SPREAD_MAX (unverified: too few samples to judge so noisy a case)."""
     from .long_context import compare_lower
     found = compare_lower(at_required, at_lower, lower, settings)
-    slower, noisy = [], []
+    rising = warming(at_lower)
+    # The warm-ups each case took at the lower context past its first (speed_samples with the protocol's rule)
+    settled = {c: int(row.get("warmups") or 1) - 1 for c, row in (at_lower.get("cases") or {}).items()
+               if int(row.get("warmups") or 1) > 1 and c not in rising}
+    slower, noisy, settling = [], [], []
     for case_id, kinds in found["slower"].items():
         row = found["cases"][case_id]
         for kind in kinds:
@@ -197,16 +210,33 @@ def lower_item(at_required, at_lower, lower, settings):
             text = (f"{case_id} {'decode' if kind == 'decode' else 'first token'} "
                     f"{fmt.format(row[key + '_at_required'])} -> {fmt.format(row[key])} {unit} "
                     f"(tolerance {tolerance:.0%})")
-            (noisy if tolerance > LOWER_SPREAD_MAX else slower).append(text)
-    rising = warming(at_lower)
+            if case_id in rising:   # still climbing after its warm-ups: the reopen's warm-up, not yet its speed
+                settling.append(text)
+            elif tolerance > LOWER_SPREAD_MAX:
+                noisy.append(text)
+            else:
+                slower.append(text + (f", slower once settled after {settled[case_id]} more warm-up requests"
+                                      if case_id in settled else ""))
     note = ("; still warming after the reopen in the same host (decode rose on every sample: "
             + ", ".join(f"{c} +{r:.0%}" for c, r in sorted(rising.items()))
             + "): the lower context's own cost is not told apart from the reopened engine's warm-up, and a certified "
             "round, which reopens the engine the same way, can stop on its repetitions' spread") if rising else ""
-    facts = {"context": lower, **({"warming": {c: round(r, 3) for c, r in rising.items()}} if rising else {})}
+    if settled:
+        note += ("; the reopened engine settled after more warm-up requests (as the certified round warms a case): "
+                 + ", ".join(f"{c} {n}" for c, n in sorted(settled.items())))
+    facts = {"context": lower, **({"warming": {c: round(r, 3) for c, r in rising.items()}} if rising else {}),
+             **({"settled_after": settled} if settled else {})}
     if slower:
         return _item("precheck_lower_context", "failed", f"at {lower:,} tokens, over {LOWER_SAMPLES} samples a "
-                     "case: " + "; ".join(slower) + note, **facts)
+                     "case: " + "; ".join(slower + [s + " (still settling)" for s in settling])
+                     + ". Settled, a case slower here is the lower context's own cost or the reopened engine's "
+                     "(an engine opened again in the same host that serves slower than its first open)" + note,
+                     **facts)
+    if settling:
+        return _item("precheck_lower_context", "unverified", f"at {lower:,} tokens a case is slower while it is still "
+                     "settling after the reopen: " + "; ".join(settling) + ". Its decode rose on every sample past "
+                     "the protocol's warm-ups, so the slower speed is the reopened engine's warm-up, not a lower "
+                     "context's cost; the certified round can stop on its repetitions' spread" + note, **facts)
     if noisy or found["unmeasured"]:
         return _item("precheck_lower_context", "unverified", f"at {lower:,} tokens the samples spread too wide to "
                      "judge: " + "; ".join(noisy + [f"{c} unmeasured" for c in found["unmeasured"]]) + note, **facts)
@@ -231,7 +261,7 @@ def run_precheck(adapter, model, data, context_tokens, quality_mode=DEFAULT_QUAL
     does (create_eval_engine); url instead: the engine behind that server, which cannot be opened again (no
     lower-context item). context_tokens: the context the engine is built for. quality_mode: the run's (protocol
     quality.modes; speed unless the run names preserve). quality_budget: the run's drift limits over the mode's
-    (partial is fine). exactness: the run's setting (protocol exactness; strict unless the run names relaxed), which
+    (partial is fine). exactness: the run's setting (protocol exactness; relaxed unless the run names strict), which
     judges the honesty replies and the request history's forks. drift: also score the quality texts against the reference (quality_item). lower: also open the
     engine at the lower context (it closes the first engine first)."""
     if quality_mode not in QUALITY_MODES:
@@ -259,7 +289,8 @@ def run_precheck(adapter, model, data, context_tokens, quality_mode=DEFAULT_QUAL
         items.append(history_item(engine, prepared, protocol, cases, fresh, served, exactness))
         # The speed samples before the quality scores: the lower context is compared with the required one as the
         # engine first served it, not with what a long score leaves behind.
-        at_required = speed_samples(engine, cases) if lower and not url else None
+        rule = protocol["speed"].get("steady_state")   # each case warmed as the certified round warms it
+        at_required = speed_samples(engine, cases, rule=rule) if lower and not url else None
         if drift:
             items.append(quality_item(engine, info, prepared, protocol, Path(data), quality_mode, quality_budget, log,
                                       model))
@@ -275,10 +306,10 @@ def run_precheck(adapter, model, data, context_tokens, quality_mode=DEFAULT_QUAL
                 engine, _ = open_engine(module, model, config or {}, speculative=True, context_tokens=point,
                                         exact_prompts=True)
                 try:
-                    items.append(lower_item(at_required, speed_samples(engine, cases), point, settings))
+                    items.append(lower_item(at_required, speed_samples(engine, cases, rule=rule), point, settings))
                 finally:
                     engine.close()
-            except Exception as error:   # an engine that cannot open again at a lower context fails the gate
+            except Exception as error:  # noqa: BLE001 - the gate fails with its cause
                 items.append(_item("precheck_lower_context", "failed",
                                    f"opening at {point:,} tokens: {type(error).__name__}: {error}"[:2000]))
     for item in items:

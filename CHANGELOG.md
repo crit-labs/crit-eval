@@ -9,6 +9,85 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-20
+
+### Overview
+
+crit-eval 0.10.3 releases protocol crit-eval-v0.10.3, in the 0.10 series. A run that names no exactness setting now
+judges in `relaxed`, as crit Core's default setting is; `--exactness strict` keeps the former rules. Every result
+records its setting, so results of one setting compare with crit-eval-v0.10.0 ones. The reference scores a model that
+ships its own modeling code on an explicit opt-in (a NemoChonk checkpoint can now be certified), and scores
+GLM-5.3-Flash, from safetensors or GGUF, on a 32 GB device. A speed case whose document is too short under a model's
+tokenizer is recorded as unmeasurable instead of stopping prepare, and a long-context prompt is the server's own
+render of its cut document. crit-eval's lint now holds crit's fail-fast rules, and a model that is there but cannot
+be read stops a run with the reader's error. crit-eval 0.10.3 ships with crit 0.32.0 and needs crit-core and
+crit-models 0.32.0 or later, whose default setting is relaxed as the protocol's is.
+
+### Added
+
+- The reference scores a model that ships its own modeling code, on an explicit opt-in: `--trust-remote-code` on
+  `run` and `reference`, or `trust_remote_code = true` in settings.toml (crit run reads it too). A model type the
+  installed transformers lacks was refused outright, so a checkpoint such as NemoChonk (modeling_nemochonk.py beside
+  its weights) could never be certified. The code is read from the checkpoint's folder only (an `auto_map` naming
+  another repository, or a missing module, is refused; nothing is downloaded); a causal LM without a base model runs
+  with its head taken out, and a matrix the code holds in its stored codes loads as stored. Without the opt-in the
+  refusal names the files and the setting.
+- The reference scores GLM-5.3-Flash (`glm5-next`) on a 32 GB device, from safetensors or GGUF. GGUF derives its
+  config and undoes its converter's layout; the indexer's pool scores run in blocks of query rows (transformers holds
+  8.6 GiB of them for one 8,192-token chunk), Kimi delta attention's chunked recurrences run 512 tokens at a time from
+  the state the piece before ends in (17 GB of intra-chunk decays otherwise), a chunked attention block caps its
+  scores at 1 GiB by taking fewer rows, and the layer-streamed forward keeps the hidden state of a layer that returns
+  more (the indexer's shared picks). Each computes what the whole tensor computes.
+
+### Changed
+
+- Lint: ruff now runs crit's fail-fast rules here too (pyproject.toml's `[tool.ruff.lint]`: Pyflakes, syntax errors,
+  BLE001 blind `except Exception`, S110 try-except-pass, S112 try-except-continue), in a new `lint` job in CI with
+  `tests/test_fail_fast.py`, which requires every kept broad catch to say why in its `# noqa: CODE - REASON`. The 13
+  catches that stay (a probe's per-endpoint answer, a stream's teardown, a timing loop's recorded failure and the
+  like) each carry their reason. No behaviour change, protocol unchanged.
+- Fail fast: a model crit-eval cannot read raises with its cause (crit_core.model's ModelSourceError, a format's own
+  error) where three readers turned it into an empty answer: the reference's 16-bit baseline dtype
+  (`sixteen_bit_dtype`: no baseline, stored with the wrong reason "the checkpoint's config declares no 16-bit
+  dtype"), a speed run's check whether the checkpoint declares quantized activations (`declares_activations`: "no
+  allowance missing") and the result's `model` description (`model_description`: null). A path with no model at all
+  (a run against a server whose checkpoint is not on this machine) still gives no description and no declared
+  activations, as before: model_sha256 comes from the prepared data. Effect on results: none for a run that
+  completes. A readable model gives the same values as before, and one that is there but unreadable now stops the run
+  or the reference with the reader's error instead of producing a result or a stored baseline that misstates why a
+  value is missing. The protocol is unchanged
+  (crit-eval-v0.10.3): no score, limit, gate or stored record of a readable checkpoint can differ.
+- Protocol `crit-eval-v0.10.3`: a run that names no exactness setting judges in `relaxed` (protocol
+  `exactness.default`), as crit Core's `DEFAULT_EXACTNESS` now is, not `strict`. `crit eval run` and `precheck`
+  without `--exactness` bound the honesty check and let output differences part at near-ties, and judge the
+  speculative match by the run's choice (`reported` unless it names `required`); `--exactness strict` keeps the
+  former rules. Every result records its setting, so results compare within one setting as before, and a result
+  from before the setting reads as it did.
+
+- The gate pre-check's lower-context item warms each speed case as the certified round does (protocol
+  speed.steady_state: a request still moving away from the one before is one more warm-up, up to the protocol's
+  bound) at both contexts, so an engine reopened in the same host is judged at the speed it settles to. A case
+  slower while still climbing past those warm-ups is unverified, named as the reopened engine's warm-up and not the
+  lower context's cost; a case slower once settled fails and says after how many warm-ups it settled
+  (`settled_after`). With one warm-up a case, the pre-check flagged reopened engines that were only settling, and one
+  build spent 45 minutes chasing such a hint.
+
+- A speed case whose whole document under the model's tokenizer is too few tokens to fill the case's prompt is not
+  measurable for that model (protocol `unmeasurable_cases`), as one whose conversation overflows already was: prepare
+  lists it under speed_unmeasurable with the reason and prepares the rest of the suite, where it failed (GLM-5.3-Flash:
+  agent-long's document is 1,978 tokens of the 2,580 it needs).
+
+### Fixed
+
+- A GGUF reference finds its decoder and head among the parameter names the GGUF presents (they are mapped to Hugging
+  Face names when read): every GGUF reference stopped with an AttributeError.
+- The reference applies the head's logit multiplier before the soft-cap (`output_multiplier`, `logit_scale`;
+  `logits_scaling` divides) and names it in the reference identity: such a family was scored with the wrong
+  distribution.
+- A long-context case's prompt is the server's render of its cut document: where the cut's last token merges with the
+  template's text after it (Glimmer's tokenizer writes ",\n" as one token), the document's window starts up to 8
+  tokens later, the first whose render holds the case's prompt tokens, where prepare built a prompt no server renders.
+
 ## [0.10.2] - 2026-12-18
 
 ### Overview

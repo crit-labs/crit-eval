@@ -35,9 +35,9 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   quality set, including texts of 1K-, 4K- and 32K-token prompts (the run's [quality
   mode](MEASUREMENTS.md#quality) sets that budget: how much drift from the checkpoint the engine may
   trade for speed, `speed` by default), and its served replies score
-  alike (honesty), as the run's [exactness setting](MEASUREMENTS.md#exactness-setting) asks: `strict` by
-  default, the bits of the same token on both paths and no output difference anywhere, or `relaxed`,
-  repeatable rows that may round apart, bounded and allowed to fork at near-ties (`--exactness relaxed`);
+  alike (honesty), as the run's [exactness setting](MEASUREMENTS.md#exactness-setting) asks: `relaxed` by
+  default, repeatable rows that may round apart, bounded and allowed to fork at near-ties, or `strict`, the
+  bits of the same token on both paths and no output difference anywhere (`--exactness strict`);
   an engine that states the levels its rows keep keeps the setting's (exactness); follow-up turns run again after everything else answer as they did first,
   whatever the engine served from a prompt cache (prompt_cache); the
   engine serves a request at the required context, answers facts placed at the start, middle
@@ -236,7 +236,17 @@ inputs and its masks, is therefore its own code. Checkpoint names reach the mode
 parameters through transformers' conversion mapping for the model type: per-expert matrices
 become fused expert tensors (each expert decoded on its own first), a table stored in shards is
 concatenated, and a text model stored under a multimodal prefix is found by its layer names.
-Vision towers and draft (MTP) layers are never read. Each layer's stored tensors are read ahead
+Vision towers and draft (MTP) layers are never read.
+
+A model type the installed transformers has no modeling code for is refused unless its checkpoint ships its own
+(config.json's `auto_map`, Python files beside the weights) and you trust it: `--trust-remote-code` on `run` and
+`reference`, or `trust_remote_code = true` in settings.toml (which `crit run` reads too). The reference then builds
+the model from that code, read from the checkpoint's folder only: an `auto_map` naming another repository, or a
+module missing from the folder, is refused, and nothing is downloaded. Where the code maps no `AutoModel`, the
+reference takes its causal LM with the output head replaced by an identity, so the forward ends at the final hidden
+state as a base model's does, and reads the head's stored weight itself; a matrix the code holds in its stored codes
+(an integer parameter of the stored shape, decoded by the code itself) is loaded as stored. Trusting it runs that
+Python on your machine. Each layer's stored tensors are read ahead
 while the previous layer runs, in large reads in file order into one host buffer (one layer, at
 most 8 GiB), and reach the GPU in one transfer, where they are dequantized. Embedding lookups
 read and decode only the rows they need, by parallel reads of exactly their bytes (plain, FP8 and
@@ -442,7 +452,9 @@ ran under `crit-eval-v0.10.0`, which starts a new series (exactness is a setting
 judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 and 0.10.1 kept;
 the changes since ran under `crit-eval-v0.10.2`, in the 0.10 series (the concurrency part's open loop and the image
 cases, both reported and never judged: no score moves, and its results compare with `crit-eval-v0.10.0` ones), which
-crit-eval 0.10.2 keeps.
+crit-eval 0.10.2 kept; the changes since ran under `crit-eval-v0.10.3`, in the 0.10 series (a run that names no
+exactness setting judges in `relaxed` instead of `strict`; every result records its setting, and results of one
+setting compare with `crit-eval-v0.10.0` ones), which crit-eval 0.10.3 keeps.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)

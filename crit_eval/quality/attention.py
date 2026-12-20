@@ -9,6 +9,12 @@ CHUNKED_SINKS = "crit_chunked_sinks"
 QUERY_BLOCK = 256
 # Keys a chunked_sink_attention block of QUERY_BLOCK rows reads at most: past them a block takes fewer rows.
 SCORE_KEYS = 4096
+# Bytes of a chunked_attention block's FP32 scores at most (its softmax makes a second such tensor): a block of
+# QUERY_BLOCK rows over more heads x keys takes fewer rows, at least MIN_ROWS. 64 query heads over 32K keys in blocks of
+# QUERY_BLOCK rows take 2 GiB of scores and 2 GiB of weights, which a device holding an FP32 mixture-of-experts layer
+# (GLM-5.3-Flash's: 14.5 GB) cannot add; within SCORE_BYTES a block is QUERY_BLOCK rows as before.
+SCORE_BYTES = 1 << 30
+MIN_ROWS = 16
 
 
 def chunked_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, sliding_window=None,
@@ -18,7 +24,7 @@ def chunked_attention(module, query, key, value, attention_mask, scaling=None, d
     sdpa's mask rules for its masks); causality and any sliding window come from positions, and a supplied mask
     (boolean, or additive as eager's) further restricts each block of rows. Query heads share their key/value head
     by broadcasting (transformers' repeat_kv without the copy), and a sliding-window layer reads only the columns
-    its block can see."""
+    its block can see. A block's scores take at most SCORE_BYTES (fewer rows over many heads x keys)."""
     import torch
     batch, heads, length, _ = query.shape
     kv_heads = key.shape[1]
@@ -29,8 +35,9 @@ def chunked_attention(module, query, key, value, attention_mask, scaling=None, d
     offset = key.shape[3] - length
     columns = torch.arange(key.shape[3], device=query.device)
     out = torch.empty(batch, kv_heads, groups, length, value.shape[-1], dtype=query.dtype, device=query.device)
-    for start in range(0, length, QUERY_BLOCK):
-        stop = min(start + QUERY_BLOCK, length)
+    step = max(MIN_ROWS, min(QUERY_BLOCK, SCORE_BYTES // max(1, batch * heads * key.shape[3] * 4)))
+    for start in range(0, length, step):
+        stop = min(start + step, length)
         rows = torch.arange(start + offset, stop + offset, device=query.device)[:, None]
         width = stop + offset
         first = max(0, start + offset - sliding_window + 1) if sliding_window else 0

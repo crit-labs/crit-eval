@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 from crit_eval.quality import prepare  # noqa: E402
-from crit_eval.run import chat, jitter, journal, long_context, runner  # noqa: E402
+from crit_eval.run import chat, jitter, journal, runner  # noqa: E402
 from test_eval import MOCK, fixture, run_full  # noqa: E402
 
 RULE = {"fraction": [0.8, 1.0]}

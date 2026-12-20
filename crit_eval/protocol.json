@@ -1,5 +1,5 @@
 {
-  "protocol": "crit-eval-v0.10.2",
+  "protocol": "crit-eval-v0.10.3",
   "requests": {
     "timeout": {
       "rule": "an engine behind a server gets no fixed time budget: each request may take floor_seconds plus slack times its expected time from the requests the engine served in this Eval (a prompt of n tokens at most t * max(1, n/m)^2 for a prompt of m tokens that prefilled in t; an output token at context c at most d * max(1, c/k) for one that decoded in d at context k; the tightest bound counts), floor_seconds alone before any; a request past it stops the Eval as hung",
@@ -49,7 +49,7 @@
     "prefill_cases": ["long-summary", "agent-long"],
     "prefill_aggregate": "prefill tok/s = prompt tokens / time to first token; the prefill score is the geometric mean over prefill_cases",
     "ttft_aggregate": "the TTFT score is the geometric mean of the case medians of time to first token in ms, over every case",
-    "unmeasurable_cases": "a speed case whose fixed conversation, rendered by the model's chat template, overflows the case's prompt tokens is not measurable for that model: prepare lists it under speed_unmeasurable with the reason, and the decode, prefill and TTFT scores aggregate over the cases left. Such a result is partial: its status says so first (partial, the cases and why), and it does not compare with a result over another case set (no baseline change is computed between them)",
+    "unmeasurable_cases": "a speed case whose fixed conversation, rendered by the model's chat template, overflows the case's prompt tokens, or whose whole document under the model's tokenizer is too few tokens to fill them, is not measurable for that model: prepare lists it under speed_unmeasurable with the reason, and the decode, prefill and TTFT scores aggregate over the cases left. Such a result is partial: its status says so first (partial, the cases and why), and it does not compare with a result over another case set (no baseline change is computed between them)",
     "disturbed_spread": 0.25,
     "disturbed": "a speed case whose measured decode speeds spread (max - min over the median) by more than disturbed_spread is measured once more, its warmups included, and the case records the first measurement's disturbance (measured_again): an engine opened again in the same host can settle and then move again while its file-backed pages come back. A case disturbed the second time stops the round: the device was disturbed (quiet rounds recorded at most about 10%); the result keeps what was measured, marked aborted, and has no status. When the case's measured repetitions decoded different replies (output_varies), only repetitions of the same reply are compared, and a case whose replies all differ is not judged disturbed",
     "host_quiet": {
@@ -192,7 +192,8 @@
   },
   "exactness": {
     "settings": ["strict", "relaxed"],
-    "default": "strict",
+    "default": "relaxed",
+    "defaulted": "a run that names no setting judges in relaxed from crit-eval-v0.10.3, in strict through crit-eval-v0.10.2; every result records the setting it judged in, so results still compare within one setting",
     "purpose": "the exactness setting the user selected the engine for, independent of the quality mode: what the engine's rows promise, not how far its output may drift (the mode's budget judges that in either setting). Precision is part of exactness: a prompt row computed with other operands than the decode row of the same token (FP8 prompt projections, a chunked prompt recurrence) is not exact, however small its drift",
     "strict": "the engine's prompt rows keep the bits of the same token decoded (exact) and its decode rows do not depend on what else the batch holds (row-exact), as crit Core's levels name them: the honesty check holds the served and the scored paths to quality.honesty.tolerance and every output difference fails the repeatable, request_history, prompt_cache and concurrency gates. Costs the speed of a prompt path that reorders or narrows the arithmetic",
     "relaxed": "the engine's rows need only be repeatable: the same request gives the same output, but a prompt row may round apart from the decode row of its token and a decode row with its batch. The honesty check bounds the paths (quality.honesty.settings.relaxed) and an output difference that parts at a near-tie passes those four gates (forks); a fork where one token clearly wins fails in either setting",

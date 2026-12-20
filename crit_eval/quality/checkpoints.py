@@ -352,12 +352,57 @@ def open_checkpoint(model, config):
     return Checkpoint(source.path, quantization)
 
 
+# The reference runs a checkpoint's own modeling code (config.json's auto_map naming Python files beside its weights,
+# for a model type transformers has no code for) only when the user opts in: this variable set to 1 (crit-eval's
+# --trust-remote-code sets it), or settings.toml's trust_remote_code = true. Code is only ever read from the
+# checkpoint's folder: an auto_map naming another repository ("org/repo--module.Class") is refused, never downloaded.
+REMOTE_CODE = "CRIT_EVAL_TRUST_REMOTE_CODE"
+
+
+def remote_code_trusted():
+    """Whether the user opted in to the checkpoint's own modeling code (REMOTE_CODE, else settings.toml)."""
+    import os
+    given = os.environ.get(REMOTE_CODE, "").strip().lower()
+    if given:
+        return given in ("1", "true", "yes", "on")
+    from .. import machine_settings
+    return machine_settings().get("trust_remote_code") is True
+
+
+def own_modeling_code(folder):
+    """The checkpoint's own modeling code its config.json names (auto_map), {auto class: "module.Class"}, or None when
+    it names none. Refuses (ValueError) an entry that names another repository or a module with no file in the
+    folder: the reference runs only code that ships beside the weights."""
+    import json
+    if folder is None or not (Path(folder) / "config.json").is_file():
+        return None
+    mapping = json.loads((Path(folder) / "config.json").read_text(encoding="utf-8")).get("auto_map")
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    found = {}
+    for kind, entry in mapping.items():
+        if not kind.startswith(("AutoConfig", "AutoModel")):
+            continue   # tokenizer and processor classes: the suite tokenizes with Core's own tokenizer
+        if not isinstance(entry, str) or "--" in entry or entry.count(".") != 1:
+            raise ValueError(f"{folder}: config.json's auto_map names {kind} as {entry!r}, not a module.Class beside "
+                             "the weights; the reference never downloads modeling code")
+        module = entry.split(".", 1)[0]
+        if not (Path(folder) / f"{module}.py").is_file():
+            raise ValueError(f"{folder}: config.json's auto_map names {kind} in {module}.py, which is not in the "
+                             "checkpoint's folder; the reference never downloads modeling code")
+        found[kind] = entry
+    if "AutoConfig" not in found or not any(kind.startswith("AutoModel") for kind in found):
+        return None
+    return found
+
+
 def scoring_refusal(model):
     """Why crit-eval's reference cannot score `model`, from its files alone (no weight is read), or None. What the
     reference would refuse later: a model Core cannot open or whose config Core's rules refuse (for a lone GGUF, an
     architecture without config rules), a GGUF architecture without layout rules (crit_eval.architectures.gguf_layout)
     or one the gguf package does not know, a scheme no CPU decoder reads, and a model type the installed transformers
-    has no modeling code for. crit run create states it before any candidate is built."""
+    has no modeling code for, unless the checkpoint ships its own and the user trusts it (remote_code_trusted,
+    own_modeling_code). crit run create states it before any candidate is built."""
     import importlib.util
     from crit_core.model import open_model
     try:
@@ -384,7 +429,18 @@ def scoring_refusal(model):
     from transformers import CONFIG_MAPPING
     kind = config.text_model_type or config.model_type
     if kind and kind not in CONFIG_MAPPING and config.model_type not in CONFIG_MAPPING:
-        return f"transformers {version('transformers')} has no modeling code for model type {kind!r}"
+        missing = f"transformers {version('transformers')} has no modeling code for model type {kind!r}"
+        try:
+            own = own_modeling_code(source.folder) if source.format != "gguf" else None
+        except ValueError as error:
+            return f"{missing}, and the checkpoint's own cannot be used: {error}"
+        if own is None:
+            return missing
+        if not remote_code_trusted():
+            files = ", ".join(sorted({entry.split(".", 1)[0] + ".py" for entry in own.values()}))
+            return (f"{missing}; the checkpoint ships its own ({files}), which the reference runs only when you trust "
+                    f"it: trust_remote_code = true in settings.toml, or crit eval's --trust-remote-code (it runs that "
+                    "Python file on this machine)")
     return None
 
 
@@ -405,9 +461,68 @@ def _text_config(model):
                              "(crit_eval.architectures.gguf_config) or the base model's config.json beside it")
         config = CONFIG_MAPPING[data["model_type"]].from_dict(data)
     else:
-        config = AutoConfig.from_pretrained(str(source.folder or model))
+        folder = str(source.folder or model)
+        data = json.loads(source.files.read(CONFIG_NAME))
+        own = None
+        if data.get("model_type") not in CONFIG_MAPPING and remote_code_trusted():
+            try:
+                own = own_modeling_code(source.folder or model)
+            except ValueError as error:
+                raise SystemExit(str(error)) from None
+        # The checkpoint's own code from its folder alone (own_modeling_code refused one that lives elsewhere).
+        config = (AutoConfig.from_pretrained(folder, trust_remote_code=True, local_files_only=True) if own
+                  else AutoConfig.from_pretrained(folder))
     text = getattr(config, "text_config", None) or config
     text._attn_implementation = "eager"
     # The modeling code's own per-expert loop (FP32 matmuls), not a grouped GEMM kernel.
     text._experts_implementation = "eager"
     return text
+
+
+# The attribute build_skeleton sets on a causal LM whose output head it took out: the head's name in the model, whose
+# stored weight the reference reads as the head.
+HEAD_TAKEN_OUT = "crit_eval_head"
+
+
+def build_skeleton(config):
+    """The decoder the reference drives (its .layers, embeddings and final norm), built from `config` without weights:
+    transformers' AutoModel for a model type it knows. For one whose config came from the checkpoint's own code
+    (_text_config, own_modeling_code), that code's AutoModel class where auto_map names one, else its causal LM with
+    the output head taken out (an identity, _head_taken_out), so the forward's first output is the final hidden state, as a base
+    model's is; the reference applies the head itself."""
+    from transformers import AutoModel, AutoModelForCausalLM, CONFIG_MAPPING
+    mapping = getattr(config, "auto_map", None) or {}
+    if config.model_type in CONFIG_MAPPING or not mapping:
+        return AutoModel.from_config(config)
+    if "AutoModel" in mapping:
+        return AutoModel.from_config(config, trust_remote_code=True)
+    if "AutoModelForCausalLM" not in mapping:
+        raise SystemExit(f"the checkpoint's own code maps neither AutoModel nor AutoModelForCausalLM "
+                         f"(auto_map: {', '.join(sorted(mapping))})")
+    model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+    base = getattr(model, getattr(model, "base_model_prefix", "") or "", None)
+    if base is not None and base is not model and hasattr(base, "layers"):
+        return base
+    head = model.get_output_embeddings()
+    named = next((name for name, child in model.named_children() if child is head), None)
+    if named is None:
+        raise SystemExit("the checkpoint's own causal LM has no base model and no output head the reference can "
+                         "take out")
+    setattr(model, named, _head_taken_out(head.weight.shape[-1]))
+    setattr(model, HEAD_TAKEN_OUT, named)
+    return model
+
+
+def _head_taken_out(width):
+    """An output head that returns its input: an identity, also where the modeling code multiplies by the head's
+    weight itself (F.linear(hidden, head.weight) gives hidden), its weight a buffer the checkpoint never loads."""
+    import torch
+
+    class HeadTakenOut(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.eye(width, device="cpu"), persistent=False)
+
+        def forward(self, x):
+            return x
+    return HeadTakenOut()

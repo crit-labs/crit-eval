@@ -29,6 +29,14 @@ tensor on an RTX 5090 at the model's shapes (blocks of 512 to 4,194 rows) and on
 the batch count, so a block is never smaller than SCORER_BYTES allows; a tensor within SCORER_BYTES runs transformers'
 own forward.
 
+transformers' glm5_next indexer (Glm5NextTextIndexer.forward) scores every query against every k-pool in one FP32
+tensor of [batch, queries, index heads, pools], and its ReLU makes a second: for an 8192-token chunk of a 32K-token
+text against its 8192 pools that is 8.6 GiB each, which a 32 GB device holding the layer cannot map.
+`glm5_indexer_forward` is that forward with its scores computed over blocks of query rows, each block's tensor at most
+SCORER_BYTES, as indexer_scorer_forward does: the same matmul of the same rows, ReLU, scale and weighted sum over the
+heads; the rest (pools, visibility, top-k, tail) as transformers has it. A tensor within SCORER_BYTES runs
+transformers' own forward.
+
 `exact_forms(model)` binds these forms to a model's modules whose forward is the code they were checked against
 (by a hash of its source, so a changed transformers keeps its own) and returns their names.
 """
@@ -47,6 +55,9 @@ CHECKED = {
     },
     "DeepseekV4IndexerScorer": {
         "7e1489dad5000d0243a37d6d2bb97a4ee1017d13a63a01d7b941c947dcd4b092": "5.20.2",   # 5.23.0 the same
+    },
+    "Glm5NextTextIndexer": {
+        "9ae93cd369a383f335ea2f4f0fbc39088d60a6c239a6bf150494784535067a7d": "5.20.2",
     },
 }
 # The indexer sources whose loop returns its selection as a boolean mask whatever the attention mask (from 5.23); the
@@ -155,10 +166,77 @@ def indexer_scorer_forward(self, q, compressed_kv, hidden_states):
     return out
 
 
-FORMS = {"Qwen4ExpTextQSAIndexer": qsa_indexer_forward, "DeepseekV4IndexerScorer": indexer_scorer_forward}
+def glm5_indexer_forward(self, hidden_states, q_resid, attention_mask, past_key_values):
+    """Glm5NextTextIndexer.forward with its pool scores over blocks of query rows of at most SCORER_BYTES each, the
+    same values (module docstring)."""
+    import torch
+    import torch.nn.functional as F
+    batch_size, seq_len = hidden_states.shape[:2]
+    hidden_shape = (batch_size, seq_len, -1, self.head_dim)
+    q = self.wq_b(q_resid).view(hidden_shape)
+    k = self.k_norm(self.wk(hidden_states)).view(hidden_shape).squeeze(2)
+    gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
+    valid_channel = attention_mask.to(k.dtype)[..., None]
+    packed_states = torch.cat([k, gate_scores, valid_channel], dim=-1)
+    kv_len = seq_len
+    current_length = seq_len
+    if past_key_values is not None:
+        cache_layer = past_key_values.layers[self.layer_idx]
+        packed_states = past_key_values.update_indexer(packed_states, self.layer_idx)
+        kv_len = cache_layer.keys.shape[-2]
+        current_length = cache_layer.get_seq_length()
+    valid_keys = packed_states[..., -1].bool()
+    visible_tokens = self.get_visible_tokens(valid_keys=valid_keys, q_length=seq_len, current_length=current_length)
+    pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states=packed_states)
+    weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
+    keys = pool_keys.transpose(-1, -2).float().unsqueeze(1)
+    width = batch_size * q.shape[2] * pool_keys.shape[1] * 4   # bytes of one query row's scores
+    block = max(1, SCORER_BYTES // width)
+    index_scores = torch.empty((batch_size, seq_len, pool_keys.shape[1]), dtype=torch.float32, device=q.device)
+    for start in range(0, seq_len, block):
+        scores = torch.matmul(q[:, start:start + block].float(), keys)
+        scores = F.relu(scores * self.softmax_scale)
+        index_scores[:, start:start + block] = torch.matmul(weights[:, start:start + block].unsqueeze(-2),
+                                                            scores).squeeze(-2)
+    pool_end = pool_indices[..., -1].clamp(0, kv_len - 1)
+    pool_visible = visible_tokens.gather(dim=-1, index=pool_end[:, None, :].expand(batch_size, seq_len, -1))
+    valid_candidates = pool_visible & pool_valid[:, None]
+    index_scores = index_scores.masked_fill(~valid_candidates, torch.finfo(index_scores.dtype).min)
+    select_k = min(self.index_topk // self.index_kpool, index_scores.shape[-1])
+    selected = index_scores.topk(select_k, dim=-1).indices
+    batch_idx = torch.arange(batch_size, device=hidden_states.device)[:, None, None]
+    selected_valid = valid_candidates.gather(-1, selected)
+    selected_indices = pool_indices[batch_idx, selected]
+    topk_indices = selected_indices.flatten(-2)
+    topk_indices = topk_indices.masked_fill(~selected_valid[..., None].expand_as(selected_indices).flatten(-2), -1)
+    output_width = self.index_topk
+    if self.index_kpool_always_select_tail:
+        topk_indices = self.append_visible_tail(topk_indices, visible_tokens, valid_keys)
+        output_width += self.index_kpool - 1
+    topk_indices = F.pad(topk_indices, (0, output_width - topk_indices.shape[-1]), value=-1)
+    topk_indices = topk_indices[..., :output_width]
+    topk_indices = topk_indices.masked_fill(~attention_mask[..., None], -1)
+    return topk_indices.to(torch.int32)
+
+
+def _glm5_indexer(self, hidden_states, q_resid, attention_mask, past_key_values):
+    """transformers' own forward where its scores fit SCORER_BYTES, glm5_indexer_forward otherwise."""
+    import torch
+    rows = hidden_states.shape[1]
+    # the keys it scores: the cache's (the attention updated it before its indexer runs), else the rows'
+    seen = past_key_values.layers[self.layer_idx].get_seq_length() if past_key_values is not None else rows
+    pools = -(-max(seen, rows) // self.index_kpool)
+    if hidden_states.shape[0] * rows * self.n_heads * pools * 4 <= SCORER_BYTES:
+        return type(self).forward(self, hidden_states, q_resid, attention_mask, past_key_values)
+    with torch.no_grad():
+        return glm5_indexer_forward(self, hidden_states, q_resid, attention_mask, past_key_values)
+
+
+FORMS = {"Qwen4ExpTextQSAIndexer": qsa_indexer_forward, "DeepseekV4IndexerScorer": indexer_scorer_forward,
+         "Glm5NextTextIndexer": _glm5_indexer}
 # Each form's version in the reference's identity: stored scores of an earlier version are scored again. 2: selects
 # exactly as transformers' loop, ties included (1 broke ties among blocks scoring 0 its own way).
-FORM_VERSIONS = {"Qwen4ExpTextQSAIndexer": 2, "DeepseekV4IndexerScorer": 1}
+FORM_VERSIONS = {"Qwen4ExpTextQSAIndexer": 2, "DeepseekV4IndexerScorer": 1, "Glm5NextTextIndexer": 1}
 
 
 def exact_forms(model):

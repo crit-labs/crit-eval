@@ -18,7 +18,7 @@ if _registry is not None:
 # The package holds its suite, protocol, probes and examples; a checkout of crit-eval is its parent.
 EVAL_DIR = Path(__file__).resolve().parent
 SUITE_DIR = EVAL_DIR / "suite"
-__version__ = "0.10.2"
+__version__ = "0.10.3"
 CONTRACT = "eval-v1"
 PROTOCOL_ID = re.compile(r"crit-eval-v(\d+)\.(\d+)\.(\d+)")
 # The ids before crit-eval had its own repository (crit-eval-v4, crit-eval-v4.1, ... crit-eval-v8): major and minor.
@@ -81,7 +81,8 @@ def checkouts():
 
 def machine_settings():
     """Memory thresholds from settings.toml (vram_headroom_gib, ram_headroom_gib, context_reserve_gib), the wanted context
-    (context_tokens) and the reference package source (eval_packages, crit_eval.quality.packages): the crit project's
+    (context_tokens), the reference package source (eval_packages, crit_eval.quality.packages) and whether the
+    reference may run a checkpoint's own modeling code (trust_remote_code, crit_eval.quality.checkpoints): the crit project's
     that crit names (PROJECT_VARIABLE), else crit-eval's checkout's, else the crit checkout's (checkouts); without one
     crit-eval uses the protocol's defaults, VRAM_HEADROOM_GIB and DEFAULT_CONTEXT_TOKENS."""
     named = os.environ.get(PROJECT_VARIABLE)
@@ -97,6 +98,8 @@ def machine_settings():
         found["context_tokens"] = value["context_tokens"]
     if isinstance(value.get("eval_packages"), str) and value["eval_packages"]:
         found["eval_packages"] = value["eval_packages"]
+    if value.get("trust_remote_code") is True:
+        found["trust_remote_code"] = True
     return found
 
 

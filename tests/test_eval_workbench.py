@@ -1,6 +1,5 @@
 """crit eval workbench on the host: the resource report, and the harness run in a folder's own Python. The harness's
 GPU measurements are checked on a device with a folder crit kernels new made."""
-import json
 from pathlib import Path
 import sys
 import tempfile

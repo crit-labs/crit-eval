@@ -344,7 +344,13 @@ class DeclaredActivationsReferenceTests(unittest.TestCase):
             folder, _, _ = nvfp4_checkpoint(Path(temp))
             self.assertTrue(declares_activations(folder))
             self.assertFalse(declares_activations(Path(temp) / "original"))
-            self.assertFalse(declares_activations(Path(temp) / "nowhere"))
+            self.assertFalse(declares_activations(Path(temp) / "nowhere"))   # no checkpoint here: nothing declared
+            broken = Path(temp) / "broken"
+            broken.mkdir()
+            (broken / "config.json").write_text("{not json")
+            from crit_core.model import ConfigError
+            with self.assertRaises(ConfigError):   # a checkpoint that is there but unreadable says why
+                declares_activations(broken)
 
     def test_fused_experts_quantize_each_matrix_input_with_its_own_scale(self):
         # Experts the modeling code multiplies through fused parameters (gate and up joined, every expert stacked):

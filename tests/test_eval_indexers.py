@@ -18,6 +18,10 @@ try:
     from transformers.models.deepseek_v4 import modeling_deepseek_v4 as deepseek4
 except ImportError:
     deepseek4 = None
+try:
+    from transformers.models.glm5_next import modeling_glm5_next as glm5
+except ImportError:
+    glm5 = None
 
 
 class Keys:
@@ -231,6 +235,68 @@ class IndexerScorerTests(unittest.TestCase):
         module = self.scorer(4, 16, 64, "cpu")
         self.assertEqual(indexers.exact_forms(torch.nn.ModuleList([module])), ["DeepseekV4IndexerScorer"])
         self.assertEqual(module.forward.__func__, indexers.indexer_scorer_forward)
+
+
+
+class PackedCache:
+    """A glm5_next cache layer as the indexer finds it: the attention's keys already holding the chunk's rows
+    ([batch, positions, 1]), and the indexer's packed rows of the chunks before, then this chunk's."""
+
+    def __init__(self, past, rows, layer):
+        self.past, self.layers = past, {layer: self}
+        self.keys = torch.zeros(past.shape[0], past.shape[1] + rows, 1)
+
+    def update_indexer(self, packed, layer):
+        return torch.cat([self.past, packed], dim=1)
+
+    def get_seq_length(self):
+        return self.keys.shape[-2]
+
+
+@unittest.skipIf(torch is None or glm5 is None, "needs torch and transformers with glm5_next")
+class Glm5IndexerTests(unittest.TestCase):
+    """Glm5NextTextIndexer with its pool scores in blocks of query rows: transformers' selection, on a prompt whole and
+    on a chunk after cached rows."""
+
+    @staticmethod
+    def indexer():
+        torch.manual_seed(0)
+        config = glm5.Glm5NextTextConfig(hidden_size=64, q_lora_rank=32, index_head_dim=16, index_n_heads=4,
+                                         index_topk=16, index_kpool=4, num_hidden_layers=1,
+                                         layer_types=["indexed_attention"], mlp_layer_types=["dense"])
+        module = glm5.Glm5NextTextIndexer(config, 0)
+        with torch.no_grad():
+            for parameter in module.parameters():
+                parameter.normal_(0, 0.3)
+        return module
+
+    def same(self, module, rows, past=0, limit=1):
+        from unittest import mock
+        hidden = torch.randn(1, rows, 64)
+        resid = torch.randn(1, rows, 32)
+        mask = torch.ones(1, rows, dtype=torch.bool)
+        packed = torch.randn(1, past, 2 * 16 + 1)
+        packed[..., -1] = 1
+        with torch.no_grad(), mock.patch.object(indexers, "SCORER_BYTES", limit):
+            whole = type(module).forward(module, hidden, resid, mask, PackedCache(packed, rows, 0) if past else None)
+            blocked = indexers.glm5_indexer_forward(module, hidden, resid, mask,
+                                                    PackedCache(packed, rows, 0) if past else None)
+            dispatched = indexers._glm5_indexer(module, hidden, resid, mask, PackedCache(packed, rows, 0) if past else None)
+        self.assertTrue(torch.equal(blocked, whole))
+        self.assertTrue(torch.equal(dispatched, whole))
+
+    def test_blocks_of_query_rows_select_as_the_whole_tensor(self):
+        module = self.indexer()
+        for rows, past, limit in ((70, 0, 4 * 18 * 4 * 3), (37, 0, 1), (40, 51, 4 * 23 * 4 * 5), (9, 30, 1 << 30)):
+            with self.subTest(rows=rows, past=past, limit=limit):
+                self.same(module, rows, past, limit)
+
+    def test_the_form_binds_only_to_the_source_it_was_checked_against(self):
+        self.assertIn(indexers.source_hash(glm5.Glm5NextTextIndexer.forward), indexers.CHECKED["Glm5NextTextIndexer"],
+                      "transformers changed the indexer: check the form against it again and update CHECKED")
+        module = self.indexer()
+        self.assertEqual(indexers.exact_forms(torch.nn.ModuleList([module])), ["Glm5NextTextIndexer"])
+        self.assertEqual(module.forward.__func__, indexers._glm5_indexer)
 
 
 if __name__ == "__main__":

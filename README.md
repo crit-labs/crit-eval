@@ -106,7 +106,7 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | free device memory | `context.device_memory` | Device memory left free with the engine built for the required context, beside the capacity gate |
 | gates | `status.gates` | Repeatable output, request history, prompt cache, retrieval, exactness (the run's setting, strict or relaxed), speculative match, sampling and quality, each passed or not, with every KPI against its limit (`status.kpis`) |
 | retrieval | `context.retrieval` | Facts at the start, middle and end of long prompts, found or not |
-| exactness | `requirements.exactness` | The exactness setting the run judged in: `strict` (the default) or `relaxed` ([measurements](docs/MEASUREMENTS.md#exactness-setting)) |
+| exactness | `requirements.exactness` | The exactness setting the run judged in: `relaxed` (the default) or `strict` ([measurements](docs/MEASUREMENTS.md#exactness-setting)) |
 | speculative_match | `speculative_match` | Whether speculative output equals plain greedy, case by case |
 | sampling | `sampling_check` | Whether sampled tokens follow the model's distribution |
 | request history | `history` | Whether the same greedy requests give the same tokens after a long request history |

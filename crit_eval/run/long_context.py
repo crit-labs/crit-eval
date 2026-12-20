@@ -121,12 +121,12 @@ def run_context(engine, info, prepared, settings, required, log, reply_logprobs=
                                                        prompt_cache=True))
                 except Hung:
                     raise
-                except Exception as error:   # the greedy request stands: its first token and retrieval
+                except Exception as error:  # noqa: BLE001 - recorded as missing, with its cause
                     missing = f"the sampled request failed: {type(error).__name__}: {error}"[:2000]
                     log(f"context {point:,}: {missing}")
         except Hung:
             raise
-        except Exception as error:  # an engine that cannot hold the context fails here, however it fails
+        except Exception as error:  # noqa: BLE001 - the point fails with its cause, however it fails
             error = f"{type(error).__name__}: {error}"[:2000]
             points[str(point)] = {"status": "failed", "context": point, "error": error}
             asked[point] = {"status": "failed", "context": point, "error": error}
@@ -171,7 +171,7 @@ def retrieval_point(engine, info, prepared, rule, case, point, log):
         tokens, sample, _ = send(engine, request)
     except Hung:
         raise
-    except Exception as error:  # an engine that cannot hold the context fails here, however it fails
+    except Exception as error:  # noqa: BLE001 - the point fails with its cause, however it fails
         log(f"retrieval {point:,}: failed ({type(error).__name__}: {error})")
         return {"status": "failed", "context": point, "error": f"{type(error).__name__}: {error}"[:2000]}
     found = judged_retrieval(tokens, prepared, prompt, point, sample)
@@ -322,7 +322,7 @@ def run_lower_context(module, model, config, prepared, protocol, required, warmu
             raise   # the server's template, not the lower context: the round cannot measure quality
         log(f"lower context: failed ({type(error).__name__}: {error})")
         return {"context": lower, "passed": False, "error": f"{type(error).__name__}: {error}"[:2000]}
-    except Exception as error:  # an engine that cannot run at a lower context fails the gate, however it fails
+    except Exception as error:  # noqa: BLE001 - the gate fails with its cause, however it fails
         log(f"lower context: failed ({type(error).__name__}: {error})")
         return {"context": lower, "passed": False, "error": f"{type(error).__name__}: {error}"[:2000]}
     found = {"context": lower, "engine_max_context": info["max_context"], "speed": measured}

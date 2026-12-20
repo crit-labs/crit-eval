@@ -171,6 +171,11 @@ def _qwen4exp(model, get):
     return qwen4exp_config(model, get, _qwen35(model, get, moe=True))
 
 
+def _glm5next(model, get):
+    from .gguf_glm5next import glm5next_config
+    return glm5next_config(model, get)
+
+
 # general.architecture -> the inverse of the converter's set_gguf_parameters for it (gguf_layout.LAYOUTS holds the
 # inverse of its tensor transforms for the same architectures).
 CONFIG_RULES = {
@@ -183,4 +188,5 @@ CONFIG_RULES = {
     "deepseek4": _deepseek4,
     "qwen4exp": _qwen4exp,
     "gemma4": _gemma4,
+    "glm5-next": _glm5next,
 }

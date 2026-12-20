@@ -212,7 +212,7 @@ def describe():
     def safely(probe, fallback=None):
         try:
             return probe()
-        except Exception:   # a probe never fails the run
+        except Exception:  # noqa: BLE001 - a probe never fails the run
             return fallback
     return {"platform": safely(platform.platform), "python": safely(platform.python_version),
             "os": safely(operating_system), "cpu": safely(cpu),
