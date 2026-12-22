@@ -12,6 +12,8 @@ A projection weight of R x K elements costs 2RK FLOPs per token at the rate of t
 (crit_eval.limits.schemes): BF16/F16/F32 (bf16), FP8 (fp8), NVFP4 (nvfp4), weight-only integer codes (AWQ, GPTQ,
 MLX, bitsandbytes NF4, compressed-tensors pack-quantized: bf16, as engines widen them for the GEMM) and 8-bit
 integer weights with per-row scales (bitsandbytes LLM.int8, compressed-tensors int-quantized: fp8, the int8 rate).
+A token multiplies only the experts its layers route it to, so a routed expert's matrix counts by the share of a
+layer's experts one token uses (expert_share).
 A GGUF's ggml block types
 count at the fp8 rate (engines multiply their integer codes on 8-bit tensor cores, which run int8 and FP8 at
 the same rate), its MXFP4 and NVFP4 at the nvfp4 rate and its F32/F16/BF16 at bf16. Embedding tables
@@ -49,6 +51,13 @@ def model_config(model):
     Rules read the text section (`text_config` over the root)."""
     source = _source(model)
     return architecture(source.config() if source else parse_model_config({}))
+
+
+def expert_share(config):
+    """The share of a layer's routed experts one token uses (experts_per_token of the experts, taken as equally sized),
+    0.0 for a model that states no routing: its experts then add nothing to a floor, which stays one."""
+    moe = config.moe
+    return min(1.0, moe.experts_per_token / moe.experts) if moe and moe.experts and moe.experts_per_token else 0.0
 
 
 def weight_files(model, drafts=False):
@@ -118,24 +127,50 @@ def matmul_flops(tensors, file_name="", draft_blocks=(), quantization=None):
     return flops, matrices
 
 
+def summed(*counts):
+    """{key: sum} over dicts of counts."""
+    out = {}
+    for found in counts:
+        for key, value in found.items():
+            out[key] = out.get(key, 0) + value
+    return out
+
+
+def matmul_flops_by_role(tensors, file_name="", draft_blocks=(), quantization=None):
+    """matmul_flops of one file's tensors apart by role: (the matrices every token multiplies, the routed experts' as
+    if a token multiplied every expert, how many matrices each format has). A token multiplies expert_share of the
+    second."""
+    experts = {name: tensor for name, tensor in tensors.items()
+               if tensor_role(name, file_name, draft_blocks).kind == "expert"}
+    dense = {name: tensor for name, tensor in tensors.items() if name not in experts}
+    (every, matrices), (routed, more) = (matmul_flops(found, file_name, draft_blocks, quantization)
+                                         for found in (dense, experts))
+    return every, routed, summed(matrices, more)
+
+
 def model_ceiling(model):
-    """Per-token arithmetic and KV bytes of the model, or None for a model without weight files."""
+    """Per-token arithmetic and KV bytes of the model, or None for a model without weight files.
+    `matmul_flops_per_token` counts what one token multiplies: every dense matrix and expert_share of the routed
+    experts'. `matmul_flops_stored` counts every stored matrix once, the arithmetic behind `weight_bytes` (the memory
+    tiers' FLOPs per weight byte)."""
     shards, drafts = weight_files(model)
     if not shards:
         return None
     config = model_config(model)
     quantization = quantization_of(config)
-    flops, matrices, read = {}, {}, 0
+    dense, experts, matrices, read = {}, {}, {}, 0
     for shard in shards:
         tensors = {tensor.name: tensor for tensor in shard.tensors}
         refuse_unread(quantization, tensors)
         read += weight_bytes(tensors, shard.path.name, drafts)
-        f, m = matmul_flops(tensors, shard.path.name, drafts, quantization)
-        for key in f:
-            flops[key] = flops.get(key, 0) + f[key]
-            matrices[key] = matrices.get(key, 0) + m[key]
+        every, routed, count = matmul_flops_by_role(tensors, shard.path.name, drafts, quantization)
+        dense, experts, matrices = summed(dense, every), summed(experts, routed), summed(matrices, count)
+    share = expert_share(config)
+    used = summed(dense, {key: round(value * share) for key, value in experts.items()})
     shape = config.attention_shape()
-    out = {"matmul_flops_per_token": flops, "matrices": matrices, "weight_bytes": read,
+    out = {"matmul_flops_per_token": {key: value for key, value in used.items() if value},
+           "matmul_flops_stored": summed(dense, experts), "expert_share": share if experts else None,
+           "matrices": matrices, "weight_bytes": read,
            "attention_layers": None, "attention_flops_per_pair": None, "kv_bytes_per_token": None,
            "recurrent_flops_per_token": 0}
     if shape:
@@ -154,6 +189,8 @@ def model_ceiling(model):
     return out
 
 
+# What a limit leaves out for a model with routed experts whose config does not say how many of them a token uses.
+UNROUTED = "the experts a token uses (the config states no routing): the limit leaves the routed experts' arithmetic out"
 RATE_SOURCES = (("tflops", "cuBLASLt GEMM"), ("mma_tflops", "raw MMA"))
 # The GEMM library each backend's probe times; its raw rates are the backend's matrix instructions.
 GEMM_LIBRARIES = {"cuda": "cuBLASLt GEMM", "hip": "hipBLASLt GEMM", "metal": "MPS GEMM", "vulkan": "cooperative-matrix GEMM"}

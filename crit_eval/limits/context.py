@@ -28,7 +28,7 @@ the maximum, a curve of long-context points up to it, and the speed cases again 
 """
 import re
 
-from .ceiling import model_config, weight_files
+from .ceiling import expert_share, model_config, weight_files
 from .tensors import tensor_role
 
 GIB = 1 << 30
@@ -90,9 +90,7 @@ def pass_bytes(model, kv_bytes_per_element, sixteen_bits=16):
     split = weight_split(model, config)
     if split is None:
         return None
-    moe = config.moe
-    share = (min(1.0, moe.experts_per_token / moe.experts) if split["experts"] and moe and moe.experts
-             and moe.experts_per_token else 0)
+    share = expert_share(config)
     saved = (1 - sixteen_bits / 16) * (split["sixteen"]["resident"] - split["sixteen"]["draft"]
                                        + split["sixteen"]["experts"] * share)
     return int(split["resident"] - split["draft"] + split["experts"] * share - saved
@@ -129,9 +127,7 @@ def draft_step_bytes(model):
                 embedding += size
     if not layers and not experts:
         return None
-    moe = config.moe
-    if experts and moe and moe.experts and moe.experts_per_token:
-        experts *= min(1.0, moe.experts_per_token / moe.experts)
+    experts *= expert_share(config) or 1.0   # a model that states no routing reads them all
     return int(layers + experts + (draft_head or head or (embedding if config.tie_word_embeddings else 0)))
 
 
@@ -343,8 +339,7 @@ def placement(model, device, vram_headroom_bytes, ram_headroom_bytes, settings, 
     resident_off = min(resident, max(0, resident - weights_room))
     host_left = None if host is None else max(0, host - (off_device if value["tokens"] else resident + experts))
     tier = ("device" if tables <= left else "host" if host_left is None or tables <= host_left else "disk") if tables else None
-    moe = config.moe
-    share = min(1.0, moe.experts_per_token / moe.experts) if experts and moe and moe.experts and moe.experts_per_token else 0
+    share = expert_share(config)
     active, missed = experts * share, (experts * share * off_device / experts) if experts else 0
     bandwidth, link, memory = (device or {}).get("bandwidth_gbs"), link_gbs(device), ((device or {}).get("host_memory_gbs") or {}).get("read")
     floors = {}

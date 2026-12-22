@@ -1,9 +1,12 @@
 """crit-eval's transport for an engine behind an OpenAI-compatible server: `crit eval run --url URL`.
 
 A chat API takes messages and returns text. Every prompt crit-eval sends is chat messages that prepare froze next to its
-token ids, and the server applies its own chat template, which must be the one prepare rendered with (prepared.json's
-chat_template: the model's own, crit's for a family whose checkpoints carry none, or a --chat-template file's); with
-quality measured, a prompt the server renders to another length fails at once. A long-context or retrieval prompt is
+token ids, rendered with the chat template prepare rendered with (prepared.json's chat_template: the model's own,
+crit's for a family whose checkpoints carry none, or a --chat-template file's). A server that takes a request's own
+template (chat-request-template-v1: crit serve) gets that template with every request, so the template it renders
+other requests with (crit serve --chat-template) changes nothing measured; another server applies its own chat
+template, which must be the same one. With quality measured, a prompt the server renders to another length fails at
+once. A long-context or retrieval prompt is
 its frame's messages with the document between the frame's head and tail decoded into them. Prompt and output
 lengths are the server's usage counts; the reply's text, encoded with the model's tokenizer, stands in for its token
 ids in the repeat, history and retrieval checks. No standard field turns end tokens off, so a reply that ends before
@@ -51,6 +54,8 @@ PLAIN_CAPABILITY = "chat-plain-v1"
 PROMPT_CACHE_CAPABILITY = "chat-prompt-cache-v1"
 # A server that declares it takes image parts in a message's content (protocol images).
 IMAGES_CAPABILITY = "chat-images-v1"
+# A server that declares it renders a request with the request's own chat_template (a Jinja source), not its own.
+REQUEST_TEMPLATE_CAPABILITY = "chat-request-template-v1"
 # The prompt tokens an image is allowed for in a request's deadline before the server has counted any.
 IMAGE_TOKENS = 4096
 
@@ -201,7 +206,8 @@ def prefilled(server, usage):
 def rendered(url, served, prepared):
     """The failure of a server that rendered a prompt to another token count than the model's chat template."""
     return (f"{url} rendered the prompt as {served} tokens where the model's chat template renders {prepared}: serve "
-            "the chat template the data was prepared with (prepared.json chat_template), thinking off")
+            "the chat template the data was prepared with (prepared.json chat_template), thinking off, or one that "
+            f"takes a request's chat_template ({REQUEST_TEMPLATE_CAPABILITY})")
 
 
 def unpacked(part):
@@ -280,6 +286,8 @@ class ChatEngine:
         if IMAGES_CAPABILITY in (card.get("capabilities") or []):
             self.generate_images = self._generate_images
         self.text = load_text(context["model"], server.chat_template)
+        # The server renders each request with the template sent with it: the one prepare rendered with.
+        self.sends_template = REQUEST_TEMPLATE_CAPABILITY in (card.get("capabilities") or [])
         self.by_bytes = None  # ids_by_bytes, built for the first quality reply
         self.named = None     # the ids by_bytes names, for the first scored list read as served
         self.packed = None   # whether the score call answers in the packed format (None: not asked yet)
@@ -300,6 +308,14 @@ class ChatEngine:
         crit = {**({"decode": "plain"} if plain else {}),
                 **({"prompt_cache": False} if self.switches_cache and not prompt_cache else {})}
         return {"crit": crit} if crit else {}
+
+    def template(self, tools=None):
+        """The request's chat template ({"chat_template": source}, or {} for a server that does not take one): the
+        template prepare renders a prompt with these tools with (transformers' selection: tool_use with tools where
+        the model has one, else default), so the server renders exactly the ids prepare froze."""
+        if not self.sends_template:
+            return {}
+        return {"chat_template": self.text.templates.select(tools=tools or None).source}
 
     def info(self):
         return {"name": self.model, "configuration": {"url": self.server.url, "model": self.model},
@@ -337,7 +353,8 @@ class ChatEngine:
         prompt = list(prompt)
         messages, tools = self.messages(prompt)
         body = {"model": self.model, "messages": messages, "max_tokens": max_new_tokens,
-                "stream": True, "stream_options": {"include_usage": True}, **({"tools": tools} if tools else {})}
+                "stream": True, "stream_options": {"include_usage": True}, **({"tools": tools} if tools else {}),
+                **self.template(tools)}
         # Every sampling field the server applies, greedy requests' neutral penalties included: one it leaves out
         # would keep the engine's own default.
         body.update(self.applied(sampling or GREEDY_REQUEST))
@@ -447,7 +464,8 @@ class ChatEngine:
         chat-images-v1: the messages go as they are, and the server's usage counts the prompt, the images' tokens
         included. Every request prefills its whole prompt."""
         body = {"model": self.model, "messages": messages, "max_tokens": max_new_tokens, "stream": True,
-                "stream_options": {"include_usage": True}, **self.applied(GREEDY_REQUEST), **self.extension()}
+                "stream_options": {"include_usage": True}, **self.applied(GREEDY_REQUEST), **self.extension(),
+                **self.template()}
         images = sum(1 for m in messages if isinstance(m["content"], list)
                      for part in m["content"] if part.get("type") == "image_url")
         text = "".join(part.get("text") or "" for m in messages if isinstance(m["content"], list)
@@ -494,7 +512,8 @@ class ChatEngine:
         url = self.server.url
         response, timing = self.server.post_timed("/chat/completions", {
             "model": self.model, "messages": messages, "max_tokens": max_new_tokens, **self.applied(GREEDY_REQUEST),
-            "logprobs": True, "top_logprobs": top_k, **({"tools": tools} if tools else {}), **self.extension()},
+            "logprobs": True, "top_logprobs": top_k, **({"tools": tools} if tools else {}), **self.extension(),
+            **self.template(tools)},
             self.deadline.seconds(len(prompt), max_new_tokens))
         # A whole reply's time bounds its prefill from above.
         self.deadline.observe(len(prompt), timing["seconds"])
@@ -701,7 +720,7 @@ class ChatEngine:
         messages, tools = self.messages(prompt)
         body = {"model": self.model, "messages": messages, "max_tokens": max_new_tokens, "stream": True,
                 "stream_options": {"include_usage": True}, **({"tools": tools} if tools else {}),
-                **self.applied(sampling or GREEDY_REQUEST), **self.extension()}
+                **self.applied(sampling or GREEDY_REQUEST), **self.extension(), **self.template(tools)}
         timeout = self.deadline.seconds(len(prompt), max_new_tokens) * max(1, clients)
         request = urllib.request.Request(self.server.url + "/chat/completions", data=json.dumps(body).encode(),
                                          headers=self.server.headers)

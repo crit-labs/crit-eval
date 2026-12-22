@@ -2170,7 +2170,27 @@ def store_canaries(model, data, texts, top_k, valid_vocab, identity, layout, log
     return "measured"
 
 
+def release_device():
+    """Hand the reference's device memory back: what its passes freed stays reserved by torch's caching allocator in
+    this process, out of reach of another (crit run eval serves the engine it measures from an engine host of its
+    own right after scoring, which then found 0.89 of 32 GiB free)."""
+    import gc
+    gc.collect()
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+
 def score_data(model, data, log=print, check=lambda: None, allowance=True, baseline=True, canaries=False):
+    """Score the data's quality texts (_score_data), then hand the device memory back (release_device)."""
+    try:
+        return _score_data(model, data, log, check, allowance, baseline, canaries)
+    finally:
+        release_device()
+
+
+def _score_data(model, data, log=print, check=lambda: None, allowance=True, baseline=True, canaries=False):
     """Score every quality text of the prepared data at every position on the checkpoint it was prepared from and
     store the scores under the data (crit_eval.quality.fixed), with the reference's own spread, unless they are stored
     already under the same identity: both quality modes judge against them. allowance (the default): also measure,

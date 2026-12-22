@@ -35,6 +35,9 @@ class TierTests(unittest.TestCase):
         found = tiers.derive(WHERE, CEILING)
         self.assertEqual((found["source"], found["active_share"], found["device_expert_share"]),
                          ("placement", 4 / 64, 0.25))
+        # The CPU's arithmetic on the bytes it reads is every stored matrix's, not the routed share one token multiplies.
+        routed = {**CEILING, "matmul_flops_per_token": {"nvfp4": 10**9}, "matmul_flops_stored": {"nvfp4": 8 * 10**9}}
+        self.assertEqual(tiers.derive(WHERE, routed), found)
         self.assertNotIn("even_hit_rate", found)   # the device's share of the experts is no hit rate
         self.assertIsNone(tiers.derive({**WHERE, "scenario": "fits_device",
                                         "bytes": {**WHERE["bytes"], "experts_off_device": 0}}, CEILING))

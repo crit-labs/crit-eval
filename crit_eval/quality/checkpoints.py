@@ -396,6 +396,30 @@ def own_modeling_code(folder):
     return found
 
 
+# The first transformers release with modeling code for a model type, where a checkpoint's own config.json does not
+# say it (its transformers_version is often the dev build it was saved with): the version a refusal names.
+MODELING_SINCE = {"qwen4_moe": "5.27", "qwen4_moe_text": "5.27"}
+
+
+def _release(text):
+    """A transformers version as a comparable tuple, or None for a dev or local build (which says nothing of a
+    release that has the code)."""
+    parts = str(text or "").split(".")
+    if len(parts) < 2 or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def transformers_needed(kind, saved, installed):
+    """The transformers version that has modeling code for model type `kind`: MODELING_SINCE's, else the release the
+    checkpoint was saved with (`saved`, config.json's transformers_version) where it is newer than `installed`; None
+    where neither says."""
+    if kind in MODELING_SINCE:
+        return MODELING_SINCE[kind]
+    found, have = _release(saved), _release(installed)
+    return saved if found and have and found > have else None
+
+
 def scoring_refusal(model):
     """Why crit-eval's reference cannot score `model`, from its files alone (no weight is read), or None. What the
     reference would refuse later: a model Core cannot open or whose config Core's rules refuse (for a lone GGUF, an
@@ -430,6 +454,10 @@ def scoring_refusal(model):
     kind = config.text_model_type or config.model_type
     if kind and kind not in CONFIG_MAPPING and config.model_type not in CONFIG_MAPPING:
         missing = f"transformers {version('transformers')} has no modeling code for model type {kind!r}"
+        needed = transformers_needed(kind, config.raw.get("transformers_version"), version("transformers"))
+        if needed:
+            missing += (f"; it needs transformers >= {needed} (pip install \"transformers>={needed}\" in the "
+                        "environment crit-eval runs in)")
         try:
             own = own_modeling_code(source.folder) if source.format != "gguf" else None
         except ValueError as error:

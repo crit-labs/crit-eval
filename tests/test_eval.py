@@ -736,6 +736,26 @@ class CeilingTests(unittest.TestCase):
         self.assertEqual(out["weight_bytes"], read)
         self.assertIsNone(ceiling.model_ceiling(Path(directory) / "missing"))
 
+    def test_a_token_multiplies_only_the_experts_it_is_routed_to(self):
+        tensors, offset = {}, 0
+        for name, shape in ([("model.layers.0.self_attn.q_proj.weight", [64, 64])]
+                            + [(f"model.layers.0.mlp.experts.{e}.up_proj.weight", [32, 64]) for e in range(8)]):
+            size = shape[0] * shape[1]
+            tensors[name] = {"dtype": "F8_E4M3", "shape": shape, "data_offsets": [offset, offset + size]}
+            offset += size
+        dense, expert = 2 * 64 * 64, 2 * 32 * 64
+        for routing, share in (({"num_experts": 8, "num_experts_per_tok": 2}, 0.25), ({}, 0.0)):
+            with self.subTest(share=share), tempfile.TemporaryDirectory() as directory:
+                model = Path(directory)
+                write_safetensors(model / "model.safetensors", tensors)
+                (model / "config.json").write_text(json.dumps({"num_hidden_layers": 1, **routing}))
+                out = ceiling.model_ceiling(model)
+                self.assertEqual(out["matmul_flops_per_token"], {"fp8": dense + 8 * expert * share})
+                self.assertEqual(out["matmul_flops_stored"], {"fp8": dense + 8 * expert})
+                self.assertEqual((out["expert_share"], out["matrices"]), (share, {"fp8": 9}))
+                missing = headroom.prefill_summary({}, out, {"bf16": 1.0, "fp8": 1.0}, [])["missing"]
+                self.assertEqual(missing, [] if share else [ceiling.UNROUTED])
+
     def test_exl2_checkpoints_are_refused_and_exl3_matrices_counted(self):
         trellis = {"model.layers.0.mlp.up_proj.trellis": {"dtype": "I16", "shape": [4, 4, 64],
                                                           "data_offsets": [0, 2048]},
