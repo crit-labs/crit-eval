@@ -84,9 +84,14 @@ class GgufEvalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = gguf_folder(directory)
             result = ceiling.model_ceiling(model)
-        # Block types at the 8-bit rate, F16 at bf16; the head, the convolution kernel and the draft block are out.
-        self.assertEqual(result["matmul_flops_per_token"], {"fp8": 2 * (512 * 256 + 256 * 256 + 512 * 256 + 2 * 256 * 512),
+        # Block types at the 8-bit rate, F16 at bf16; the head, the convolution kernel and the draft block are out. The
+        # config states no routing, so a token's count leaves the routed experts out (expert_share 0, the limit's
+        # missing names it) and only the stored count, the memory tiers', holds them.
+        self.assertEqual(result["matmul_flops_per_token"], {"fp8": 2 * (512 * 256 + 256 * 256 + 512 * 256),
                                                             "bf16": 2 * 512 * 256})
+        self.assertEqual(result["expert_share"], 0)
+        self.assertEqual(result["matmul_flops_stored"], {"fp8": 2 * (512 * 256 + 256 * 256 + 512 * 256 + 2 * 256 * 512),
+                                                         "bf16": 2 * 512 * 256})
         self.assertEqual(result["matrices"], {"fp8": 5, "bf16": 1})
         stored = {"IQ3_S": 110 / 256, "Q4_K": 144 / 256, "Q6_K": 210 / 256, "F16": 2, "F32": 4}
         read = (512 * 256 + 256 * 256) * stored["IQ3_S"] + 512 * 256 * stored["Q4_K"] + 16 * 256 * stored["Q6_K"] \

@@ -9,6 +9,51 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-22
+
+### Overview
+
+crit-eval 0.10.4 keeps protocol crit-eval-v0.10.3: no score, gate or stored record moves. Eval now injects its own
+chat template: to crit serve, every chat request carries the template prepare rendered its prompt with, so what Eval
+measures no longer depends on the server's `--chat-template`. The prefill and time-to-first-token limits of a
+mixture-of-experts model count the experts a token uses instead of every routed expert, so these limits rise (about
+four times for a model that routes 8 of 256 experts), and `crit eval probe` times the block-scaled FP8 instruction
+of an sm_120a GPU, which reads an RTX 5090 at 945 FP8 TFLOPS instead of 497: probe the device again. The reference
+hands its device memory back after scoring, so crit run eval's engine host can load after it, and a model type the
+installed transformers lacks is refused with the version that has it. crit-eval 0.10.4 ships with crit 0.33.0 and
+needs crit-core and crit-models 0.32.0 or later.
+
+### Changed
+
+- Eval injects its own chat template: to a server that takes a request's own template (`chat-request-template-v1`,
+  crit serve), every chat request carries `chat_template`, the template prepare rendered its prompt with (the
+  model's own, crit's for its family, or prepare's `--chat-template`; `tool_use` for a prompt with tools where the
+  model has one). What Eval measures and certifies no longer depends on the template the server renders other
+  requests with, such as crit serve's `--chat-template`; another server must still render that template itself.
+  The prompts are the ones the protocol already measures, so its id is unchanged.
+
+### Fixed
+
+- Scoring the reference (`score_data`) left the memory its passes had freed reserved by torch's caching allocator in
+  the calling process. crit run eval, which scores a new data folder and then serves the engine from an engine host of
+  its own, found 0.89 of 32 GiB free and failed its load. `score_data` now hands the device memory back when it ends,
+  also when it refuses.
+- The prefill and time-to-first-token limits of a mixture-of-experts model counted every routed expert of every layer
+  for every token, as if a token used them all. They now count the experts a token uses (experts per token over
+  experts), so these limits rise, and an engine's fraction of them falls, by up to the inverse of that share: a model
+  that routes 8 of 256 experts read a limit about four times too low. Results keep their protocol: no measurement or
+  gate moves, and a run recomputes the limit of data prepared before. The memory tiers keep the count over every stored
+  matrix (`matmul_flops_stored`). A config that states no routing leaves the experts out, and `missing` says so.
+- A model type the installed transformers has no modeling code for was refused without saying what to install: a
+  Qwen4 MoE checkpoint (`qwen4_moe`) under transformers 5.20 failed with "no modeling code". The refusal now names the
+  version that has it, `transformers >= 5.27` for `qwen4_moe`, or the release the checkpoint was saved with where that
+  is newer than the installed one.
+- `crit eval probe` read the FP8 and the FP4 times FP8 tensor cores of an sm_120a GPU at half their rate: it timed the
+  plain instruction alone (`kind::f8f6f4`), and the block-scaled one with unit scales (`kind::mxf8f6f4`) computes the
+  same sums faster. An RTX 5090 reads 945 TFLOPS for FP8 instead of 497, and 930 for FP4 times FP8 instead of 496, so
+  the prefill limit of a model with FP8 or FP4 matrices rises. A device file from before this change reads as
+  outdated: probe the device again.
+
 ## [0.10.3] - 2026-12-20
 
 ### Overview

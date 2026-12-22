@@ -262,8 +262,10 @@ medians: copy bandwidth (2 GiB device-to-device copies, read plus written), dens
 with FP32 accumulation at prefill-like shapes for BF16, FP8 E4M3 and NVFP4 (16-element E4M3 block
 scales) as `tflops`, raw tensor-core rates as `mma_tflops` (`mma.sync` with operands in registers on
 every SM: `bf16` and `fp16` into FP32, `fp16_acc` FP16 into FP16, `fp8` E4M3 into FP32 from sm_89, and
-on sm_120a `nvfp4`, E2M1 with E4M3 block scales, and `fp4_fp8`, E2M1 times E4M3 through
-`kind::f8f6f4`), plus total and least free device memory and host memory. cuBLASLt's GEMMs are not
+on sm_120a `nvfp4`, E2M1 with E4M3 block scales, and `fp4_fp8`, E2M1 times E4M3; there `fp8` and
+`fp4_fp8` are each timed through two instructions that compute the same sums, `kind::f8f6f4` and the
+block-scaled `kind::mxf8f6f4` with unit scales, and the faster one is the format's rate: 497 and 945
+TFLOPS for `fp8` on an RTX 5090), plus total and least free device memory and host memory. cuBLASLt's GEMMs are not
 every device's best kernels: on an RTX 5090 its BF16 GEMM reached 185 to 215 TFLOPS where the BF16
 tensor cores run 251, and FP16 accumulation runs twice the FP32-accumulate rate (499). Every floor
 therefore takes each format's best probed rate, the larger of the two (`headroom.rates` records the
@@ -303,8 +305,12 @@ probe that measured no turn prices none, and the placement says so.
 ([crit_eval/limits/ceiling.py](../crit_eval/limits/ceiling.py)): 2 × rows × columns for every
 projection in its stored format (BF16, FP8 or NVFP4; a GGUF's block types at the FP8 rate, the
 rate int8 tensor cores share, and its MXFP4/NVFP4 at the NVFP4 rate), excluding gathered embeddings, the vision
-tower, draft layers and the output head; 4 × heads × head dim per query-key pair in each
-full-attention layer; and the chunked linear-attention recurrence. The floor is matmul FLOPs at
+tower, draft layers and the output head. A routed expert's projections count by the share of a layer's experts one token
+uses (`expert_share`, experts per token over experts): a token multiplies 8 of 256 experts, not all of them. For a
+config that states no routing the experts are left out, which keeps the limit a limit, and `missing` says so.
+`matmul_flops_stored` keeps the sum over every stored matrix, which the memory tiers divide by the weight bytes.
+Added to the projections are 4 × heads × head dim per query-key pair in each full-attention layer and the chunked
+linear-attention recurrence. The floor is matmul FLOPs at
 each format's best probed rate, attention at the faster of the BF16 and FP8 rates (FP8 Q·Kᵀ and P·V fit
 the quality budget, so a BF16 attention floor can be beaten), and the recurrence at the BF16 rate.
 

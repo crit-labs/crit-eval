@@ -29,8 +29,8 @@ UNMEASURED = ("the expert cache's hit rate: the engine reports no expert_reads a
 
 def derive(where, ceiling=None):
     """The tiers a placement (context.placement) implies, or None when every weight it reads is on the device or Eval
-    cannot place the model. ceiling: the model's arithmetic (matmul FLOPs per token over its weight bytes, for the CPU
-    path's arithmetic)."""
+    cannot place the model. ceiling: the model's arithmetic (every stored matrix's matmul FLOPs over the weight bytes,
+    for the CPU path's arithmetic on the bytes it reads)."""
     if not where:
         return None
     b = where["bytes"]
@@ -39,7 +39,9 @@ def derive(where, ceiling=None):
     if not resident_off and not off:
         return None
     active = int(where.get("active_expert_bytes_per_token") or 0)
-    flops = sum(((ceiling or {}).get("matmul_flops_per_token") or {}).values())
+    # A ceiling from before the stored count held every expert in its per-token count: the same sum.
+    counted = (ceiling or {}).get("matmul_flops_stored") or (ceiling or {}).get("matmul_flops_per_token") or {}
+    flops = sum(counted.values())
     weights = (ceiling or {}).get("weight_bytes")
     rates = where.get("rates_gbs") or {}
     return {"source": "placement", "scenario": where["scenario"], "tokens": where.get("tokens"),

@@ -25,7 +25,9 @@
 // Raw tensor-core rates (mma_tflops): mma.sync throughput with operands in registers and every SM busy, per input and
 // accumulator format: BF16 and FP16 into FP32, FP16 into FP16 (twice the FP32-accumulate rate on some devices), E4M3
 // into FP32 (sm_89+), and on sm_120a E2M1 with E4M3 block scales (NVFP4) and E2M1 times E4M3 (kind::f8f6f4, the
-// rate of FP4 weights with FP8 activations). A GEMM moves operands through memory, so it reaches less than these,
+// rate of FP4 weights with FP8 activations). On sm_120a the E4M3 and E2M1 x E4M3 products are timed as the
+// block-scaled kind::mxf8f6f4 with unit scales too, which computes the same sums, and the faster of the two
+// instructions is the format's rate. A GEMM moves operands through memory, so it reaches less than these,
 // but more than cuBLASLt where cuBLASLt's kernels are not the device's best (BF16 on an RTX 5090: 185 vs 252). The
 // probe is built for the device's own architecture (`crit eval probe` passes it); a kind the build cannot run is
 // omitted.
@@ -470,10 +472,12 @@ double host_turn_us(int turns) {
 
 // Raw tensor-core rates: mma.sync throughput per input and accumulator format, every SM busy, operands in registers.
 // Kinds: 0 bf16->f32, 1 f16->f32, 2 f16->f16, 3 e4m3->f32, 4 e2m1 x e2m1 block-scaled (nvfp4) -> f32,
-// 5 e2m1 x e4m3 (kind::f8f6f4) -> f32.
-constexpr int kMmaKinds = 6;
-constexpr const char* kMmaNames[kMmaKinds] = {"bf16", "fp16", "fp16_acc", "fp8", "nvfp4", "fp4_fp8"};
-constexpr int kMmaK[kMmaKinds] = {16, 16, 16, 32, 64, 32};
+// 5 e2m1 x e4m3 (kind::f8f6f4) -> f32, 6 e4m3 x e4m3 and 7 e2m1 x e4m3 block-scaled (kind::mxf8f6f4) with unit scales
+// -> f32. Kinds of one name are two instructions for the same product, and the faster is reported: on sm_120a the
+// block-scaled form multiplies the same operands to the same sums at a higher rate than the plain one.
+constexpr int kMmaKinds = 8;
+constexpr const char* kMmaNames[kMmaKinds] = {"bf16", "fp16", "fp16_acc", "fp8", "nvfp4", "fp4_fp8", "fp8", "fp4_fp8"};
+constexpr int kMmaK[kMmaKinds] = {16, 16, 16, 32, 64, 32, 32, 32};
 constexpr int kMmaChains = 8;   // independent accumulators per thread, enough to keep the tensor cores fed
 
 // The kinds this build's device code runs: FP8 from sm_89, the FP4 kinds on sm_120a/sm_121a only.
@@ -486,7 +490,7 @@ __global__ void mma_kinds(int* out) {
     kinds |= 0x8;
 #endif
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    kinds |= 0x30;
+    kinds |= 0xf0;
 #endif
     *out = kinds;
 }
@@ -532,6 +536,20 @@ __global__ void mma_rate(float* out, int iters) {
                 asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e2m1.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            if constexpr (KIND == 6 || KIND == 7) {
+                const uint32_t scale = 0x7f7f7f7fu;   // UE8M0 1.0 in every byte
+                const uint16_t zero = 0;
+                if constexpr (KIND == 6)
+                    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%10}, {%11,%12};"
+                                 : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale), "h"(zero), "h"(zero));
+                else
+                    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%10}, {%11,%12};"
+                                 : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale), "h"(zero), "h"(zero));
+            }
 #endif
         }
     }
@@ -553,7 +571,9 @@ double mma_tflops(int kind, int sms) {
             case 2: mma_rate<2><<<blocks, threads>>>(out, iters); break;
             case 3: mma_rate<3><<<blocks, threads>>>(out, iters); break;
             case 4: mma_rate<4><<<blocks, threads>>>(out, iters); break;
-            default: mma_rate<5><<<blocks, threads>>>(out, iters); break;
+            case 5: mma_rate<5><<<blocks, threads>>>(out, iters); break;
+            case 6: mma_rate<6><<<blocks, threads>>>(out, iters); break;
+            default: mma_rate<7><<<blocks, threads>>>(out, iters); break;
         }
     };
     cudaEvent_t start, stop;
@@ -768,13 +788,17 @@ int main(int argc, char** argv) {
         cudaFree(mma_out);
     }
     cudaGetLastError();
+    std::vector<std::pair<std::string, double>> mma_best;   // each name's fastest kind, in the kinds' order
     for (int kind = 0; kind < kMmaKinds; ++kind) {
         const double t = mma_supported & (1 << kind) ? mma_tflops(kind, prop.multiProcessorCount) : 0.0;
-        if (t > 0.0) {
-            char item[96];
-            std::snprintf(item, sizeof item, "%s\"%s\": %.1f", mma.empty() ? "" : ", ", kMmaNames[kind], t);
-            mma += item;
-        }
+        const auto same = std::find_if(mma_best.begin(), mma_best.end(), [&](const auto& b) { return b.first == kMmaNames[kind]; });
+        if (same != mma_best.end()) same->second = std::max(same->second, t);
+        else if (t > 0.0) mma_best.emplace_back(kMmaNames[kind], t);
+    }
+    for (const auto& best : mma_best) {
+        char item[96];
+        std::snprintf(item, sizeof item, "%s\"%s\": %.1f", mma.empty() ? "" : ", ", best.first.c_str(), best.second);
+        mma += item;
     }
     int runtime = 0;
     cudaRuntimeGetVersion(&runtime);

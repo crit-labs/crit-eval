@@ -232,11 +232,11 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
                                       spec=None if context_tokens else package_spec(config, model, log))
     required = requirement["tokens"]
     ceiling = prepared.get("ceiling")
-    if ceiling is None:
+    if "matmul_flops_stored" not in (ceiling or {}):   # none, or data prepared when a token was priced at every expert
         try:
-            ceiling = model_ceiling(model)
+            ceiling = model_ceiling(model) or ceiling
         except (OSError, ValueError, KeyError):
-            ceiling = None
+            pass   # the headers cannot be read here: the prepared count, or none
     continuations = load_continuations(data, prepared)
     reference_identity = {"model_sha256": prepared["model"]["sha256"], "reference": REFERENCE_VERSION,
                           **fixed.identity(fixed.texts(prepared), protocol["quality"]["top_k"], prepared["valid_vocab"])}

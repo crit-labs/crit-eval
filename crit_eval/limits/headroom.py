@@ -292,7 +292,8 @@ def end_to_end_summary(speed, ttft, decode_score, speed_of_light):
 
 
 def prefill_summary(speed, ceiling, tflops, prefill_cases):
-    cases, missing, speeds, ceilings = {}, [], [], []
+    cases, speeds, ceilings = {}, [], []
+    missing = [model_ceiling.UNROUTED] if (ceiling or {}).get("expert_share") == 0 else []
     for case_id in prefill_cases:
         case = (speed or {}).get("cases", {}).get(case_id)
         if not case or case.get("status") != "measured":

@@ -376,6 +376,23 @@ class ChatServerTests(unittest.TestCase):
         # Without quality a server's own template is measured as it renders.
         self.assertEqual(self.run_eval(("history",))["history"]["passed"], True)
 
+    def test_a_server_that_takes_a_requests_template_gets_the_one_prepare_rendered_with(self):
+        # crit serve (chat-request-template-v1) renders each request with the template sent with it, whatever its own:
+        # the one prepare selected for the prompt's tools.
+        self.server.card = {"capabilities": ["chat-request-template-v1"]}
+        templates = SimpleNamespace(select=lambda name=None, tools=None: SimpleNamespace(
+            source="TOOL_USE" if tools else "DEFAULT"))
+        with patch.object(Text, "templates", templates, create=True):
+            self.run_eval(("speed", "history"))
+        sent = [r for r in self.server.requests if "messages" in r]
+        self.assertEqual({(bool(r.get("tools")), r.get("chat_template")) for r in sent},
+                         {(False, "DEFAULT"), (True, "TOOL_USE")})
+        # Another server renders with its own and gets none.
+        self.server.requests.clear()
+        self.server.card = {}
+        self.run_eval(("history",))
+        self.assertFalse([r for r in self.server.requests if "chat_template" in r])
+
     def test_a_served_engines_facts_give_its_speculative_match_and_its_pass_floor(self):
         self.server.card = {"capabilities": ["chat-plain-v1"],
                             "engine_facts": {"speculative": True, "plain": True, "draft_width": 3, "bytes_per_pass": 2e9}}
@@ -831,9 +848,14 @@ class ChatServerTests(unittest.TestCase):
                 patch.object(reference, "sixteen_bit_dtype", lambda model: None), \
                 patch.object(reference, "model_identity",
                              lambda model, chat_template=None: {"sha256": "model" if model == "source" else "x"}):
-            with self.assertRaisesRegex(SystemExit, "not the checkpoint"):
-                reference.score_data("other", self.data, log=lambda m: None)
-            how = reference.score_data("source", self.data, log=lambda m: None, allowance=False)
+            released = []
+            with patch.object(reference, "release_device", lambda: released.append(True)):
+                with self.assertRaisesRegex(SystemExit, "not the checkpoint"):
+                    reference.score_data("other", self.data, log=lambda m: None)
+                how = reference.score_data("source", self.data, log=lambda m: None, allowance=False)
+            # Its device memory goes back after every scoring, refused or not: crit run eval serves an engine host
+            # of its own right after it.
+            self.assertEqual(released, [True, True])
             self.assertEqual((how["method"], how["positions"]), ("scored", sum(len(i) - 1 for i, _ in texts.values())))
             self.assertEqual((how["spread"], how.get("allowance")), ("scored", None))   # skipped when asked to
             # By default (protocol quality.allowance): a checkpoint that declares quantized activations gets its

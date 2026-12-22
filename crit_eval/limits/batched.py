@@ -23,7 +23,7 @@ a single pass; engines that speculate decode more than a token per row per step,
 fixed decode denominator does."""
 import math
 
-from .ceiling import matmul_flops, model_config, weight_files
+from .ceiling import matmul_flops_by_role, model_config, summed, weight_files
 from .context import weight_split
 from .schemes import quantization_of
 from .tensors import tensor_role
@@ -44,14 +44,11 @@ def batch_terms(model, kv_bytes_per_element):
     quantization = quantization_of(config)
     for shard in shards:
         tensors = {tensor.name: tensor for tensor in shard.tensors}
-        kinds = {name: tensor_role(name, shard.path.name, drafts).kind for name in tensors}
-        for into, subset in ((dense, {n: t for n, t in tensors.items() if kinds[n] != "expert"}),
-                             (experts, {n: t for n, t in tensors.items() if kinds[n] == "expert"})):
-            flops, _ = matmul_flops(subset, shard.path.name, drafts, quantization)
-            for fmt, value in flops.items():
-                into[fmt] = into.get(fmt, 0) + value
+        every, routed, _ = matmul_flops_by_role(tensors, shard.path.name, drafts, quantization)
+        dense, experts = summed(dense, every), summed(experts, routed)
         # The output head: every row of a decode step produces logits (matmul_flops leaves it out for prefill).
-        head += sum(2 * math.prod(t.shape) for n, t in tensors.items() if kinds[n] == "head" and len(t.shape) == 2)
+        head += sum(2 * math.prod(t.shape) for n, t in tensors.items()
+                    if tensor_role(n, shard.path.name, drafts).kind == "head" and len(t.shape) == 2)
     if head:
         # Priced at the BF16 rate, as engines run the head.
         dense["bf16"] = dense.get("bf16", 0) + head

@@ -122,10 +122,11 @@ its data; a model with its own refuses one. `prepared.json` records the template
 its `origin` (`model`, `crit` or `file`), its `sha256` by name and, for crit's or a file's, its
 `file` name and `source`. A template that is none of the model's files is part of the model's
 identity, so `reference`, packages and `crit run ... eval` find the checkpoint's data by it, and
-`run` refuses data prepared with another one, or with an earlier crit's own. An engine behind a
-server must render the same template: `crit serve`'s `ResidentChat` loads crit's own for such a
-family itself (Core's `load_model_text`); for a `--chat-template` file the adapter loads its text
-with `load_model_text(model, chat_template=SOURCE)`.
+`run` refuses data prepared with another one, or with an earlier crit's own. Eval injects that
+template into every request to a server that takes a request's own (`chat-request-template-v1`:
+`crit serve`, whatever its `--chat-template`), so the engine renders exactly what prepare rendered;
+another server must render the same template itself. An adapter loads the text for a
+`--chat-template` file with `load_model_text(model, chat_template=SOURCE)`.
 
 ## GGUF models
 
@@ -238,7 +239,9 @@ become fused expert tensors (each expert decoded on its own first), a table stor
 concatenated, and a text model stored under a multimodal prefix is found by its layer names.
 Vision towers and draft (MTP) layers are never read.
 
-A model type the installed transformers has no modeling code for is refused unless its checkpoint ships its own
+A model type the installed transformers has no modeling code for is refused, naming the transformers version that has
+it where crit-eval knows one (`MODELING_SINCE` in crit_eval/quality/checkpoints.py: `qwen4_moe` needs 5.27, or the
+release the checkpoint was saved with), unless its checkpoint ships its own
 (config.json's `auto_map`, Python files beside the weights) and you trust it: `--trust-remote-code` on `run` and
 `reference`, or `trust_remote_code = true` in settings.toml (which `crit run` reads too). The reference then builds
 the model from that code, read from the checkpoint's folder only: an `auto_map` naming another repository, or a
@@ -296,9 +299,13 @@ The greedy cases send `temperature: 0`; the [sampled speed](MEASUREMENTS.md#samp
 model's own sampling (`temperature`, `top_p`, `top_k`, `min_p`) and a `seed`, and the sampling check asks
 for `logprobs` and `top_logprobs` on its streamed replies.
 
-Every prompt goes as the chat messages and tools `prepare` froze next to its token ids, and the
-server applies its own chat template, which must be the data's ([Chat templates](#chat-templates)):
-the speed cases, held-out prompts, request history, the long-context curve and retrieval. Prompt
+Every prompt goes as the chat messages and tools `prepare` froze next to its token ids, rendered with the data's
+chat template ([Chat templates](#chat-templates)): the speed cases, held-out prompts, request history, the
+long-context curve and retrieval. A server whose card declares `chat-request-template-v1` (crit serve) gets that
+template with every request, as `chat_template` (the template prepare rendered the prompt with: `tool_use` for a
+prompt with tools where the model has one), so the template it renders other requests with, such as `crit serve
+--chat-template`'s, changes nothing measured. Another server applies its own chat template, which must be the
+data's. Prompt
 and output lengths are the server's `usage` counts, which it must stream
 (`stream_options.include_usage`), and every sample records them as `served`
 with the finish reason. No standard field turns end tokens off, so a reply that ends early,
@@ -454,7 +461,7 @@ the changes since ran under `crit-eval-v0.10.2`, in the 0.10 series (the concurr
 cases, both reported and never judged: no score moves, and its results compare with `crit-eval-v0.10.0` ones), which
 crit-eval 0.10.2 kept; the changes since ran under `crit-eval-v0.10.3`, in the 0.10 series (a run that names no
 exactness setting judges in `relaxed` instead of `strict`; every result records its setting, and results of one
-setting compare with `crit-eval-v0.10.0` ones), which crit-eval 0.10.3 keeps.
+setting compare with `crit-eval-v0.10.0` ones), which crit-eval 0.10.3 and 0.10.4 keep.
 A change that can move a
 score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
 repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)
