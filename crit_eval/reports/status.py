@@ -87,7 +87,8 @@ def _gates(result):
     gates += _history_gate(result)
     gates.append(_prompt_cache_gate(result))
     gates.append(_quality_gate(result))
-    gates.append(_sampling_gate(result))
+    if (result.get("sampling_check") or {}).get("status") != "not applicable":   # a canvas's tokens are no draws
+        gates.append(_sampling_gate(result))
     gates += _context_gates(result)
     gates.append(_concurrency_gate(result))
     gates += _host_quiet_gate(result)
@@ -301,13 +302,17 @@ def _quality_gate(result):
     if honesty.get("passed") is False:
         failures += honesty["failures"]
     detail = "sets " + ", ".join(quality["sets"]) if not failures else "; ".join(failures)
-    if honesty.get("passed") is not None:
+    if honesty.get("passed") is not None and honesty.get("canvases"):   # protocol canvases.replies
+        mean = honesty.get("passes_per_canvas")
+        detail += "; served replies' canvases judged by the checkpoint's own rule" + (
+            f" ({mean:.1f} passes a canvas)" if mean else "")
+    elif honesty.get("passed") is not None:
         detail += f"; served replies scored alike within {honesty['max_abs_logprob_diff']:.1e}"
         asked = (honesty.get("judged_by") or {}).get("exactness")
         if asked:   # the engine states the exactness it asks of its rows: the check judged by it, not the setting
             detail += (f" (judged at the {asked['prompt']} prompt rows and {asked['decode']} decode rows the engine "
                        f"asks: tolerance {honesty['tolerance']:g})")
-    if honesty.get("passed") is False and honesty.get("max_abs_logprob_diff", 0.0) > honesty.get("tolerance", 0.0):
+    if honesty.get("passed") is False and honesty.get("max_abs_logprob_diff", 0.0) > (honesty.get("tolerance") or 0.0):
         detail += ("; " + HONESTY_HINT)
     elif honesty and honesty.get("passed") is None:
         # Only a check that judged nothing is "not checked": a passed one said so above.
@@ -1446,7 +1451,8 @@ def concurrency_goal(result):
         return clients, row["aggregate_tps"], drafted.get("ceiling_tps"), drafted.get("basis")
     speculative = bool((result.get("engine") or {}).get("speculative"))
     plain = None if speculative else (row.get("ceiling") or {}).get("ceiling_tps")
-    return clients, row["aggregate_tps"], plain, None if speculative else "one token per row per step"
+    return clients, row["aggregate_tps"], plain, None if speculative else (
+        found.get("ceiling_basis") or "one token per row per step")
 
 
 def _concurrency_limit(result):
@@ -1726,7 +1732,8 @@ def _decode_line(d, e):
             f", {d['tokens_per_round']:.2f} tokens/round" if d.get("tokens_per_round") else "")
     if d["ceiling"] and d.get("ceiling_basis"):
         decode += (f", {_pct(d['fraction_of_ceiling'])} of its ceiling {d['ceiling']:.1f} "
-                   "(one token per model pass at its bandwidth floor)")
+                   + ("(one token per model pass at its bandwidth floor)" if d["ceiling_basis"] == "one token per pass"
+                      else f"({d['ceiling_basis']}, each at its floor)"))
     elif d["ceiling"]:
         decode += (f", {_pct(d['fraction_of_ceiling'])} of its ceiling {d['ceiling']:.1f} "
                    f"(this drafter at floor costs {_num(d['speed_of_light'], '.1f')}"

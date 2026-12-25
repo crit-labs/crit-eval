@@ -1,5 +1,5 @@
 {
-  "protocol": "crit-eval-v0.10.3",
+  "protocol": "crit-eval-v0.10.5",
   "requests": {
     "timeout": {
       "rule": "an engine behind a server gets no fixed time budget: each request may take floor_seconds plus slack times its expected time from the requests the engine served in this Eval (a prompt of n tokens at most t * max(1, n/m)^2 for a prompt of m tokens that prefilled in t; an output token at context c at most d * max(1, c/k) for one that decoded in d at context k; the tightest bound counts), floor_seconds alone before any; a request past it stops the Eval as hung",
@@ -325,6 +325,19 @@
       "fairness": "Jain's index, (sum x)^2 / (n sum x^2), over each completed request's completion tokens a second of its time in the system: 1 when every request was served at the same rate, 1/n when one got everything"
     },
     "ceiling": "per level, an aggregate ceiling of clients / the floor of one batched decode step of clients rows: the largest of (the weights read on every pass held on the device + the routed experts the rows touch held on the device + rows x (KV bytes per token at the protocol's KV precision x the pool's mean context + the fixed state)) / bandwidth, the host bytes (the resident weights off the device, at most those a step reads, + the touched experts read from host memory) on the faster of two paths, copied over the host link (bytes / the probed link rate) or computed on the CPU (the longer of bytes / host memory's read rate and rows x each row's arithmetic on its share of them / the probed CPU rate; host_path, host_paths_ms), and rows x the active matmul FLOPs per token at each stored format's best rate + the rows' attention FLOPs; a layer of E experts routing k per token touches E x (1 - (1 - k/E)^rows) of them. Where the run's memory tiers (headroom.tiers) leave experts off the device, the touched experts beyond what the device can hold come from host memory every step, and so do those the engine's expert cache misses at its hit rate: a level's own where its requests report expert_reads and expert_hits (level requests: a served cohort's crit_telemetry, Core's in-process cohort rows), else the run's single-stream rate, measured (the decode suite's requests, else the engine's telemetry() counters) or declared by host_bytes_per_pass. Without one the misses beyond the capacity bound are unmeasured (the ceiling's unmeasured): the bound alone is priced and every other routed expert read from the device, an optimistic ceiling the status names. Each row brings its own misses, so such an engine serves little more at N rows than at one. The level's fraction is its aggregate over its ceiling, at its own hit rate where it reports one"
+  },
+  "canvases": {
+    "purpose": "how a model that writes canvases (its config's canvas_length: a block-diffusion model, which denoises a canvas of tokens together over several passes) is measured where the other rules assume a token a pass. Judged by the same budgets, gates and goals; a model without a canvas takes none of these rules",
+    "since": "crit-eval-v0.10.5",
+    "quality": "the reference and the engine score a text as the same noised canvases (crit_core.canvas): the scored tokens in canvases of canvas_length, the prompt's as a prompt's own and the continuation's as the continuation's, half of each canvas's tokens replaced by random ones, drawn by position alone, and every token of the canvas scored in one pass that sees the text before the canvas and the whole canvas. The stored noise name must equal the engine's reference",
+    "speed": "a round is one denoising pass, so tokens per round is the canvas over its passes. A reply may come in one piece, so decode covers every output token from the end of the engine's own prefill (prefill_ms) to the last token, else the whole request",
+    "limits": "a pass gives at best the run's own tokens per pass, and takes the longer of its weights read and a canvas of prompt arithmetic. How few passes settle a canvas is the model's and the rule's, not a bandwidth limit",
+    "replies": {
+      "rule": "in place of quality.honesty: each canvas of the engine's served greedy replies to the honesty sets' prompts settled by the checkpoint's own rule (generation_config: max_denoising_steps, t_min, t_max, confidence_threshold): after every pass it may take, or in a pass whose mean entropy over the canvas, at that pass's temperature, is below confidence_threshold, and it gives that pass's most likely tokens. A canvas given before that is a faster engine by a worse text, which the score of one pass cannot see",
+      "slack": 1.1,
+      "slack_rule": "the entropy is taken over the reported top_k and the reply's own rounding: the threshold times slack"
+    },
+    "sampling_check": "not applicable: a canvas's tokens are its settling pass's most likely ones, not draws from a distribution"
   },
   "images": {
     "purpose": "reported, never judged, and no gate, goal, KPI or stage choice reads it: what a prompt with an image costs on an engine that takes images (the prompt tokens an image becomes, the time to the first token with it, decode after it) and whether the engine reads the image at all",

@@ -579,6 +579,10 @@ def prepare(model, data, speed_tokens=None, sampling=None, chat_template=None):
         # Arithmetic and KV bytes per token for the prefill and long-context decode floors.
         "ceiling": model_ceiling(model),
     }
+    canvas = (prepared["ceiling"] or {}).get("canvas_length")
+    if canvas:   # a model that writes canvases: their length, and when its generation config settles one
+        from crit_core.canvas import schedule
+        prepared["canvases"] = {"length": canvas, **schedule(text.generation.raw)}
     # Held-out prompts: outside the speed suite, never a tuning target (protocol "heldout"), each with its user text's
     # tokens inside the template's frame, which a run cuts to its drawn length (protocol jitter).
     heldout = json.loads((SUITE_DIR / "heldout.json").read_text(encoding="utf-8"))

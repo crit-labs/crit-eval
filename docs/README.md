@@ -11,19 +11,38 @@ Every engine runs it the same way: `crit eval` fixes the prompts, output lengths
 and quality references, so results from different runs, agents and machines compare.
 
 ```text
+# once per machine
 crit eval probe --out device.json
 crit eval context --model MODEL_DIR --device device.json
-crit eval pin --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR [--context TOKENS]
-crit eval reference --model MODEL_DIR --data EVAL_DATA_DIR [--no-allowance] [--no-baseline] [--canaries]
+
+# once per checkpoint: a published reference package, or your own
 crit eval fetch --model MODEL_DIR --data EVAL_DATA_DIR [--packages FOLDER_OR_URL]
+crit eval prepare --model MODEL_DIR --data EVAL_DATA_DIR
+crit eval reference --model MODEL_DIR --data EVAL_DATA_DIR [--no-allowance] [--no-baseline] [--canaries]
+crit eval pin --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR [--context TOKENS]
 crit eval pack --data EVAL_DATA_DIR --packages FOLDER
-crit eval run --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR --device device.json [--context TOKENS] [--quality-mode preserve] [--exactness relaxed] --out result.json
-crit eval run --url http://127.0.0.1:8000/v1 --model MODEL_DIR --data EVAL_DATA_DIR --context TOKENS --out result.json
+
+# each engine
+crit eval precheck --url http://127.0.0.1:8000/v1 --model MODEL_DIR --data EVAL_DATA_DIR --context TOKENS
+crit eval run --url http://127.0.0.1:8000/v1 --model MODEL_DIR --data EVAL_DATA_DIR --device device.json --context TOKENS [--quality-mode preserve] [--exactness strict] --out result.json
 crit eval status result.json [--baseline earlier.json] [--device device.json] [--data EVAL_DATA_DIR] [--kernels kernels.json]
 crit eval compare a.json b.json
-crit eval ab --adapter my_adapter.py --config A.json --config-b B.json --model MODEL_DIR --data EVAL_DATA_DIR --out ab.json
-crit eval kernels --adapter my_adapter.py --model MODEL_DIR --data EVAL_DATA_DIR --device device.json --out kernels.json [--work RULES]
+
+# engines in process: a crit package (--package DIR) or your adapter (--adapter FILE)
+crit eval run --package DIR --model MODEL_DIR --data EVAL_DATA_DIR --device device.json --out result.json
+crit eval ab --package DIR --config A.json --config-b B.json --model MODEL_DIR --data EVAL_DATA_DIR --out ab.json
+crit eval kernels --package DIR --model MODEL_DIR --data EVAL_DATA_DIR --device device.json --out kernels.json [--work RULES]
 ```
+
+| To | Read |
+| --- | --- |
+| Install crit-eval and see what each command needs | [Setup](#setup) |
+| Measure a GGUF, or a checkpoint quantized elsewhere | [GGUF models](#gguf-models), [Other weight formats](#other-weight-formats-and-quantization-schemes) |
+| Measure an engine through its server | [Engines behind a server](#engines-behind-a-server) |
+| Know how far a run goes in the time it has | [Stages](#stages), [Pre-check](#pre-check) |
+| Go on from a run that stopped | [Journal and resume](#journal-and-resume) |
+| Read a result, and compare two | [Results and status](#results-and-status), [Protocol versions](#protocol-versions) |
+| See where the GPU time goes | [Kernel profile](#kernel-profile), [Kernel workbench](#kernel-workbench) |
 
 Results report facts; crit-eval does not classify or rank. The builder reasons from them:
 
@@ -46,12 +65,12 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   model's sampling distribution ([sampling](MEASUREMENTS.md#sampling-check)); against a baseline (normally the
   run's first candidate, whose stage 1 measured them), the held-out prompts keep up (generality); requests served at
   once decode what each decodes alone and ran together (concurrency); an engine that computes on the host was
-  measured on a quiet one ([host_quiet](MEASUREMENTS.md#host-quiet), from crit-eval-v0.9.1). A failing gate blocks
+  measured on a quiet one ([host_quiet](MEASUREMENTS.md#host-quiet)). A failing gate blocks
   qualification whatever the speed.
 - **Goals and KPIs:** decode, prefill, time to first token and the long-context scores, each
   against its physical [limit](MEASUREMENTS.md#limits); quality as the share of the drift budget
   the worst set uses. crit-eval states each goal with the fraction of its limit reached and its run-to-run
-  spread, and leaves their order to the run (`crit run`). From crit-eval-v7 the decode KPI,
+  spread, and leaves their order to the run (`crit run`). The decode KPI,
   its goal and the stop record's decode are the [sampled decode](MEASUREMENTS.md#sampled-speed), at the
   model's own sampling, with the greedy decode reported next to it. Once the follow-up turns ran, their time to
   first token is a goal too (`followup_ttft`), against its
@@ -95,10 +114,12 @@ separately:
 | --- | --- | --- |
 | `probe` | Device ceilings: free memory, copy bandwidth, GEMM and raw tensor-core TFLOPS per format | CUDA toolkit (`nvcc`, cuBLASLt) on the target machine, or on ROCm `--backend hip` with `hipcc` and hipBLASLt |
 | `context` | The max context the engine must serve | the probe result, `config.json`, safetensors or GGUF headers |
+| `fetch --model M --data D` | The checkpoint's published [reference package](MEASUREMENTS.md#reference-packages): prepared data and scores | a network connection or a package folder |
 | `prepare --model M --data D` | Freeze the suite as token ids, with arithmetic per token; `--chat-template FILE` for a model without a [chat template](#chat-templates) of its own | `tokenizers`, `jinja2` |
 | `reference --model M --data D` | Score the quality texts once on the checkpoint `D` was prepared from and store the scores in `D` | `torch`, `transformers`, `safetensors` (`gguf` for a GGUF), a GPU |
 | `pin` | Pin the decode text (once per data directory) | the engine's dependencies |
 | `run` | Evaluate an engine | Python standard library and the engine's dependencies |
+| `precheck` | In minutes, the gates an engine most often fails a whole round on ([Pre-check](#pre-check)) | as `run` |
 | `kernels` | Rank kernels by GPU time per phase | Linux, a CUDA toolkit with CUPTI, or ROCm with rocprofiler-sdk (`--backend hip`) |
 
 Use one data directory per model so every engine gets the same prompts. Data prepared for an
@@ -156,7 +177,8 @@ From a Hugging Face GGUF repository, download the one quantization you want and 
 file: a folder with several quantizations holds several models and is refused.
 
 Configs are derived for the `llama`, `qwen2`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`,
-`deepseek4` (DeepSeek V4), `qwen4exp` (Qwen3.8-Flash-Next) and `gemma4` (Gemma 4) architectures (another
+`deepseek4` (DeepSeek V4), `qwen4exp` (Qwen3.8-Flash-Next), `glm5-next` (GLM-5.3-Flash) and `gemma4` (Gemma 4)
+architectures (another
 architecture gets the generic shape keys when its metadata needs nothing more, and is refused by
 name otherwise), tokenizers for byte-level BPE
 vocabularies with the `qwen2`, `qwen35`, `llama-bpe`, `deepseek-v3`, `joyai-llm` (DeepSeek V4's)
@@ -366,9 +388,9 @@ required context.
 
 | Stage | Adds | What it gives |
 |---|---|---|
-| 1 | each speed case once; the held-out prompts; quality on every set up to 2,048 tokens with the honesty check; the request history on the shortest speed case | decode, prefill and time to first token with its floor (`speed.ttft_floor_ms`, the shortest prompt's); the held-out decode, every later Eval's generality baseline, and the generality gate against a baseline; the quality gate; the history gate; the memory the required context needs at the engine's `kv_bytes_per_token` against what the load left free (`context.fit`; unmeasured without that count); decode projected to the required context from every context measured (`context.creep`) |
+| 1 | each speed case once; the held-out prompts; the sampled suite at one seed, after a warmup that serves the sampling check; quality on every set up to 2,048 tokens with the honesty check; the request history on the shortest speed case | the sampled decode, which is the decode score, and the sampling gate; prefill and time to first token with its floor (`speed.ttft_floor_ms`, the shortest prompt's); the held-out decode, every later Eval's generality baseline, and the generality gate against a baseline; the quality gate; the history gate; the memory the required context needs at the engine's `kv_bytes_per_token` against what the load left free (`context.fit`; unmeasured without that count); decode projected to the required context from every context measured (`context.creep`) |
 | 2 | the speed cases under 8,192 prompt tokens once more, compared with their stage 1 request (a second and third time when they disagree); the follow-up turns; the longer quality sets and any stage 1 had no room for; the long-context curve's first point (32,768 tokens) and retrieval below it | the repetitions' spread; prompt-cache KPIs; long-text quality and the honesty check's long reply; long-context time to first token, decode and retrieval |
-| 3 | the sampled suite at one seed after a warmup that serves the sampling check; the speculative match on the two shortest cases; the follow-up turns again | sampled decode and the sampling gate; the speculative match; the prompt-cache gate |
+| 3 | the speculative match on the two shortest cases; the follow-up turns again | the speculative match; the prompt-cache gate |
 
 Stage 1 runs on every engine, but not blindly: after its first speed case it prices each further case and quality set
 at the rates measured so far, and leaves out one that would pass the budget (`over_budget`; a speed case left out
@@ -387,10 +409,10 @@ No stage serves the required context itself or opens a second engine. The curve 
 retrieval at the points below it, and the capacity and lower-context gates are unmeasured. `--certify`, for the
 candidate that will ship, runs stage 3 whatever the budget, one request at the requirement (the curve's last point,
 retrieval on its reply), which the capacity gate needs, and after the engine closes the speed cases once on an
-engine opened at the lower context, which the lower-context gate needs (stage 3 ran it in crit-eval 0.4). An engine that serves the requirement serves every context below it, so the curve's middle points are
-not measured.
+engine opened at the lower context, which the lower-context gate needs. An engine that serves the requirement serves
+every context below it, so the curve's middle points are not measured.
 
-`--stage full` runs every part at the protocol's warmups and repetitions, as before stages; `--warmups` and
+`--stage full` runs every part at the protocol's warmups and repetitions; `--warmups` and
 `--repetitions` apply to it alone. A profile (`--profile hub`) fixes its own parts and has no stages.
 
 ### Pre-check
@@ -398,9 +420,10 @@ not measured.
 `crit eval precheck --adapter A|--url U --model M --data D --context N [--quality-mode preserve] [--exactness relaxed]` asks, in
 minutes, the gates a candidate most often fails a whole round on, each once: the honesty check on the short honesty
 texts and on one long reply at the curve's first point (scored after the prompt the server rendered), the request
-history around those requests (its forks judged in the exactness setting `relaxed`), the device memory left after the load and, with
-an adapter, the shortest and longest speed cases on an engine opened again at the lower context against the required
-one (twice the protocol's tolerance: one sample each). It prints what failed, exits 4 when something did, and writes
+history around those requests (its forks judged in the exactness setting `relaxed`), the device memory left after the
+load, with an adapter or a package the speed cases on an engine opened again at the lower context against the required
+one (three samples each) and every quality text against the reference by the run's drift budget, which a staged round
+does for the long texts only from stage 2 on. `--no-drift` leaves the last out and `--no-lower` the lower context. It prints what failed, exits 4 when something did, and writes
 the items with `--out`. Its verdicts are hints under the protocol's rules, never a gate; `crit run ... serve --check
 --data D` runs it on a crit candidate.
 
@@ -439,38 +462,37 @@ same engine. `crit eval journal R.journal.jsonl` says how far a round got; `--no
 ## Protocol versions
 
 Every prepared data directory and result records the protocol it ran under, `protocol` in
-[protocol.json](../crit_eval/protocol.json), versioned as crit-eval is: `crit-eval-v0.1.0` is
-version 0.1.0, the protocol crit-eval was released with (until then `crit-eval-v8`, whose data is prepared again:
-adaptive sampled repetitions move the sampled decode score; the reference scores carry over, since their identity is
-the model, the texts and the reference version, not the protocol). Scores compare
-within one series: one minor version before 1.0 (0.1.x), one major version from 1.0 on. Versions come with
-crit-eval's releases only, and the release names them: between releases every change to the protocol or the suite
-stays under the protocol id of the coming release, and nothing in a change picks a version: the changes since the
-0.5.x releases (which all ran `crit-eval-v0.5.0`) ran under `crit-eval-v0.6.0`, the coming release's working id,
-which crit-eval 0.6.0 kept; crit-eval 0.6.1 kept `crit-eval-v0.6.0`, and the changes since ran under
-`crit-eval-v0.7.0`, which crit-eval 0.7.0 kept; the changes since ran under `crit-eval-v0.7.1`, which crit-eval
-0.7.1, 0.7.2 and 0.7.3 kept; the changes since ran under `crit-eval-v0.8.0` and then `crit-eval-v0.8.1`, and
-crit-eval 0.8.1 kept `crit-eval-v0.8.1` (no release kept `crit-eval-v0.8.0`); the changes since ran under
-`crit-eval-v0.8.2`, which crit-eval 0.8.2 kept; the changes since ran under `crit-eval-v0.8.3` and then
-`crit-eval-v0.9.0`, which starts a new series (every request built from its case's one definition, so the concurrency
-part asks each prompt at its case's own length) and which crit-eval 0.9.0 kept (no release kept `crit-eval-v0.8.3`);
-the changes since ran under `crit-eval-v0.9.1`, in the 0.9 series, which crit-eval 0.9.1 kept; the changes since
-ran under `crit-eval-v0.10.0`, which starts a new series (exactness is a setting of its own, strict by default, and
-judges the forks and the honesty check that the quality mode `speed` judged before) and which crit-eval 0.10.0 and 0.10.1 kept;
-the changes since ran under `crit-eval-v0.10.2`, in the 0.10 series (the concurrency part's open loop and the image
-cases, both reported and never judged: no score moves, and its results compare with `crit-eval-v0.10.0` ones), which
-crit-eval 0.10.2 kept; the changes since ran under `crit-eval-v0.10.3`, in the 0.10 series (a run that names no
-exactness setting judges in `relaxed` instead of `strict`; every result records its setting, and results of one
-setting compare with `crit-eval-v0.10.0` ones), which crit-eval 0.10.3 and 0.10.4 keep.
-A change that can move a
-score (the speed, held-out, quality or long-context cases and their prompts, output lengths, warmups and
-repetitions, aggregation, the quality thresholds or scoring rules, and any harness change that measures differently)
-is listed in the changelog as one, so the release can say whether it starts a series. `compare` warns when results
-come from different series. Data prepared under one series runs under each of its versions as long as it froze the
-suite crit-eval ships; otherwise `run` and `ab` ask to prepare it again. A test pins every released version to its
-protocol and suite, so a released protocol cannot change. A baseline compares only with results of its prepared data, suite and series. The ids
-before crit-eval's own releases (`crit-eval-v4` to `crit-eval-v8`) each form a series of their own
-major version.
+[protocol.json](../crit_eval/protocol.json), versioned as crit-eval is. **Scores compare within one series:** one
+minor version before 1.0 (0.10.x), one major version from 1.0 on. `compare` warns when results come from different
+series, and a baseline compares only with results of its prepared data, suite and series.
+
+| Protocol | crit-eval releases | What it brought |
+| --- | --- | --- |
+| `crit-eval-v0.10.5` | 0.10.5 | Models that write [canvases](MEASUREMENTS.md#canvas-models) are measured; no other model's score moves |
+| `crit-eval-v0.10.3` | 0.10.3, 0.10.4 | A run that names no exactness setting judges in `relaxed` instead of `strict`; results of one setting compare across the series |
+| `crit-eval-v0.10.2` | 0.10.2 | The concurrency part's [open loop](MEASUREMENTS.md#open-loop) and the [image cases](MEASUREMENTS.md#images), reported and never judged |
+| `crit-eval-v0.10.0` | 0.10.0, 0.10.1 | New series: [exactness](MEASUREMENTS.md#exactness-setting) is a setting of its own and judges the forks and the honesty check, which the quality mode `speed` judged before |
+| `crit-eval-v0.9.1` | 0.9.1 | An engine that computes on the host is measured on a [quiet host](MEASUREMENTS.md#host-quiet) |
+| `crit-eval-v0.9.0` | 0.9.0 | New series: [every request built from its case's one definition](MEASUREMENTS.md#one-request-per-case), so the concurrency part asks each prompt at its case's own length |
+| `crit-eval-v0.8.2` | 0.8.2 | The quality mode `speed` judges a checkpoint's quantized activations by their measured allowance |
+| `crit-eval-v0.8.1` | 0.8.1 | New series: decode speed is sampled decode alone; retrieval lets a reasoning model think first |
+| `crit-eval-v0.7.1` | 0.7.1 to 0.7.3 | Honesty judged by the engine's stated levels; steady state in staged runs |
+| `crit-eval-v0.7.0` | 0.7.0 | New series: the sampled suite runs in stage 1; a held-out prompt is judged against its own noise; keys equal to values are cached once |
+| `crit-eval-v0.6.0` | 0.6.0, 0.6.1 | New series: the quality modes `preserve` and `speed`; concurrency is a gate |
+| `crit-eval-v0.5.0` | 0.5.0 to 0.5.3 | New series: one repetition a case at steady state, drawn prompt lengths, near-tie forks |
+
+Older ones are in the [changelog](../CHANGELOG.md). The ids before crit-eval's own releases (`crit-eval-v4` to
+`crit-eval-v8`) are a series each.
+
+- **Versions come with releases.** Between releases every change to the protocol or the suite stays under the id of
+  the coming release, and a test pins every released version to its protocol and suite, so a released protocol cannot
+  change.
+- **What starts a series:** a change that can move a score, which the changelog lists as one: the speed, held-out,
+  quality or long-context cases and their prompts, output lengths, warmups and repetitions, the aggregation, the
+  quality thresholds or scoring rules, and any harness change that measures differently.
+- **Data carries over within a series** as long as it froze the suite crit-eval ships; otherwise `run` and `ab` ask to
+  prepare it again. Reference scores carry over further: their identity is the model, the texts and the reference
+  version, not the protocol.
 
 ## Results and status
 

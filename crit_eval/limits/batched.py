@@ -23,7 +23,7 @@ a single pass; engines that speculate decode more than a token per row per step,
 fixed decode denominator does."""
 import math
 
-from .ceiling import matmul_flops_by_role, model_config, summed, weight_files
+from .ceiling import canvas_tokens, matmul_flops_by_role, model_config, summed, weight_files
 from .context import weight_split
 from .schemes import quantization_of
 from .tensors import tensor_role
@@ -64,7 +64,8 @@ def batch_terms(model, kv_bytes_per_element):
     return {"resident_bytes": split["resident"] - split["draft"], "expert_bytes": split["experts"],
             "experts": (moe.experts if moe else 0) or 0, "experts_per_token": (moe.experts_per_token if moe else 0) or 0,
             "dense_flops": dense, "expert_flops": experts, "kv_bytes_per_token": kv,
-            "fixed_state_bytes": config.fixed_state_bytes(kv_bytes_per_element), "attention_flops_per_pair": attention}
+            "fixed_state_bytes": config.fixed_state_bytes(kv_bytes_per_element), "attention_flops_per_pair": attention,
+            **({"canvas_length": canvas_tokens(config)} if canvas_tokens(config) else {})}
 
 
 def touched(experts, per_token, rows):
@@ -83,11 +84,18 @@ def step_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, columns=1
     "host_ms" on its "host_path" (link or cpu; "host_paths_ms" both), "host_bytes", "hit_rate", "hit_rate_source" and,
     without a hit rate, "unmeasured" (the misses beyond the capacity bound). columns: the tokens each row computes in
     the step, a verify pass's drafts and its pending token (drafted_floor): every column multiplies and attends, and
-    routes its own experts, while a row's KV and fixed state are read once for all its columns."""
+    routes its own experts, while a row's KV and fixed state are read once for all its columns. A model that writes
+    canvases (terms' canvas_length) computes a canvas of columns per row, of which a step gives terms["tokens_per_pass"]
+    (the run's own tokens per pass over a canvas), the ceiling's tokens (protocol canvases)."""
     missing = [name for name, value in (("model weight headers", terms), ("device bandwidth (--device)", bandwidth_gbs),
                                         ("device GEMM rates (--device)", tflops)) if not value]
     if missing:
         return None, missing
+    gives = 1.0
+    if terms.get("canvas_length"):
+        columns, gives = terms["canvas_length"], terms.get("tokens_per_pass")
+        if not gives:
+            return None, ["tokens per pass over a canvas from the speed cases"]
     columns = max(1, int(columns))
     share = touched(terms["experts"], terms["experts_per_token"], rows * columns)
     active = min(1.0, terms["experts_per_token"] / terms["experts"]) if terms["experts"] else 0.0
@@ -138,7 +146,7 @@ def step_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, columns=1
     bound = max(parts, key=parts.get)
     step = parts[bound]
     out = {"rows": rows, "memory_ms": memory, "compute_ms": compute, "step_ms": step, "bound": bound,
-           "ceiling_tps": rows / step * 1000 if step else None, "expert_share": share if terms["experts"] else None,
+           "ceiling_tps": rows * gives / step * 1000 if step else None, "expert_share": share if terms["experts"] else None,
            **({"columns": columns} if columns > 1 else {})}
     if tiers:
         out.update(host_ms=paths[path] if path else 0.0, host_path=path, host_paths_ms=paths,
@@ -147,6 +155,12 @@ def step_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, columns=1
         if source == "unmeasured":
             out["unmeasured"] = UNMEASURED
     return out, []
+
+
+def step_basis(terms):
+    """What a step's ceiling counts of each row (step_floor)."""
+    return ("the run's tokens per pass over a canvas, per row" if (terms or {}).get("canvas_length") else
+            "one token per row per step")
 
 
 def drafted_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, width=0, tokens_per_round=None,
@@ -162,7 +176,7 @@ def drafted_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, width=
         return None, ["draft_width from the adapter (a drafting engine's batched round)"]
     if not width:
         found, missing = step_floor(terms, rows, context, bandwidth_gbs, tflops, host)
-        return ({**found, "basis": "one token per row per step"} if found else None), missing
+        return ({**found, "basis": step_basis(terms)} if found else None), missing
     lacking = [name for name, value in (("tokens per round from the speed cases", tokens_per_round),
                                         ("draft_bytes_per_step from the adapter or the model's draft layers",
                                          draft_bytes_per_step)) if not value]

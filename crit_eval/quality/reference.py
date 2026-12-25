@@ -86,8 +86,8 @@ from .prepare import PREPARED, model_identity, prepared_template
 from .fixed import STORE
 from ..limits.schemes import PRIMARY, SchemeError
 from .attention import CHUNKED, CHUNKED_SINKS, _sink_attention, chunked_attention, chunked_sink_attention
-from .checkpoints import (STAGE_LIMIT, TORCH_DTYPES, TensorCheckpoint, _Substituted, _stored_tensor, _text_config,
-                          HEAD_TAKEN_OUT, build_skeleton, open_checkpoint)
+from .checkpoints import (STAGE_LIMIT, TORCH_DTYPES, TensorCheckpoint, _Substituted, _model_config, _stored_tensor,
+                          _text_section, HEAD_TAKEN_OUT, build_skeleton, canvas_length, open_checkpoint)
 from .prompt_state import (PROMPT_CHUNK, CacheUnsupported, PromptState, _Job, _OrderUnsafe, _Own, _Pass, _Prompt,
                            _StateMemory, _apply, _hidden, _shared_chunks, _state, _watched)
 
@@ -576,6 +576,8 @@ class StreamingReference:
     # Fused expert parameters decoded expert by expert as the forward reads them (_StreamedExperts): None where one
     # would take more than half the device's free memory in FP32, True for every one, False for none.
     stream_experts = None
+    # The tokens of a canvas, for a model that writes its reply a canvas at a time (canvases.CanvasReference).
+    canvas = None
 
     def __init__(self, model, device="cuda", declared_activations=False, dtype=None, canary=None):
         import os
@@ -608,10 +610,11 @@ class StreamingReference:
         if dtype is not None and str(dtype).removeprefix("torch.") not in SIXTEEN_BITS:
             raise ValueError(f"dtype must be one of {', '.join(SIXTEEN_BITS)}")
         self.dtype = None if dtype is None else getattr(torch, str(dtype).removeprefix("torch."))
-        self.config = _text_config(model)
+        whole = _model_config(model)
+        self.config = _text_section(whole)
         self.checkpoint = open_checkpoint(model, self.config)
         with _meta_parameters():
-            self.skeleton = build_skeleton(self.config)
+            self.skeleton = self._skeleton(whole)
         if self.dtype is not None:
             # The skeleton's (meta) parameters in the dtype, as from_pretrained(dtype=...) builds them: a module that
             # follows its weight's dtype (an embedding's scale) computes in it.
@@ -671,6 +674,10 @@ class StreamingReference:
         self.layer_keys, self.ahead, self.reader, self.host = None, None, None, None
         if canary == "skip_layer":
             self.skipped = self._layer_count() // 2
+
+    def _skeleton(self, whole):
+        """The decoder the reference drives, without weights, of a model with config `whole`."""
+        return build_skeleton(self.config)
 
     def _double_rope_base(self):
         """The rope_base canary: every rotary frequency table the model computed when built (a buffer named
@@ -738,6 +745,7 @@ class StreamingReference:
         transforms = get_model_conversion_mapping(self.skeleton)
         renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
         converters = [t for t in transforms if isinstance(t, WeightConverter)]
+        converters += self._expert_converters(converters)
         found = {}
         if not converters:
             return found, members
@@ -765,6 +773,22 @@ class StreamingReference:
             for pattern in parts:
                 parts[pattern].sort(key=lambda part: dot_natural_key(part[1]))
         return found, members
+
+    def _expert_converters(self, converters):
+        """The converters transformers' mapping lacks for a model whose own release stores its experts fused
+        (experts.gate_up_proj, experts.down_proj) and whose quantized releases store each expert's matrices
+        (experts.N.gate_proj and the rest, as ModelOpt exports a model): gate over up, the experts stacked, as its
+        converters of the same form do."""
+        from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter
+        fused = {"gate_up_proj": ("gate_proj", "up_proj"), "down_proj": ("down_proj",)}
+        apart = {part for key in self.checkpoint.where for part in ("gate_proj", "up_proj", "down_proj")
+                 if f".experts.0.{part}." in key}
+        made = {target.rsplit(".", 1)[-1] for c in converters for target in c.target_patterns if "experts" in target}
+        return [WeightConverter(source_patterns=[f"experts.*.{part}.weight" for part in parts],
+                                target_patterns=f"experts.{name}",
+                                operations=[MergeModulelist(dim=0)] + [Concatenate(dim=1)] * (len(parts) > 1))
+                for name, parts in fused.items() if name not in made and apart.issuperset(parts)
+                and any(own.endswith(f"experts.{name}") for own in self.names)]
 
     def _renamed(self):
         """{modeling-code name: stored key} of the checkpoint's tensors that transformers' renamings for the model
@@ -1842,32 +1866,69 @@ class StreamingReference:
         model's tail (tail; else outputs are the forward's final hidden states) and head, SCORE_ROWS positions at a
         time. cap: _head's (multiplier, soft-cap)."""
         torch = self.torch
-        multiplier, cap = cap
-        targets, tops, values = [], [], []
-        start = 0
+        rows, start = [], 0
         for piece, out in zip(pieces, outputs):
             self._implementation(self.chunked if long else "eager")
             # FP32 rows: the baseline's 16-bit hidden states as they are, a product of 16-bit values accumulated in FP32.
             hidden = (self._tail(piece, out.to(self.device)) if tail else out.to(self.device))[0].float()
-            following = torch.tensor(ids[start + 1:start + len(piece) + 1], device=self.device)
-            for row in range(0, len(following), SCORE_ROWS):
-                rows = hidden[row:row + SCORE_ROWS][:len(following) - row]
-                if self.head_inputs:
-                    from ..limits.schemes import quantize_activations
-                    rows = quantize_activations(rows, *self.head_inputs)
-                logits = rows @ head.T
-                if multiplier != 1.0:
-                    logits = logits * multiplier
-                if cap:
-                    logits = torch.tanh(logits / cap) * cap
-                logprobs = torch.log_softmax(logits.double(), dim=-1)
-                block = following[row:row + SCORE_ROWS]
-                targets.append(logprobs.gather(1, block[:, None])[:, 0].cpu())
-                top = logprobs.topk(top_k, dim=-1)
-                tops.append(top.indices.cpu())
-                values.append(top.values.cpu())
+            rows.append(self._head_rows(hidden, ids[start + 1:start + len(piece) + 1], head, cap, top_k))
             start += len(piece)
-        return torch.cat(targets), torch.cat(tops), torch.cat(values)
+        return tuple(torch.cat(part) for part in zip(*rows))
+
+    def _head_rows(self, hidden, targets, head, cap, top_k):
+        """score_texts' rows of final hidden states [n][hidden] whose first ones predict the ids `targets`: their
+        log-probabilities, the top_k ids and theirs, SCORE_ROWS positions at a time. cap: _head's."""
+        torch = self.torch
+        multiplier, cap = cap
+        targets = torch.tensor(targets, dtype=torch.int64, device=self.device)
+        found = [(torch.empty(0, dtype=torch.float64), torch.empty(0, top_k, dtype=torch.int64),
+                  torch.empty(0, top_k, dtype=torch.float64))]
+        for row in range(0, len(targets), SCORE_ROWS):
+            rows = hidden[row:row + SCORE_ROWS][:len(targets) - row]
+            if self.head_inputs:
+                from ..limits.schemes import quantize_activations
+                rows = quantize_activations(rows, *self.head_inputs)
+            logits = rows @ head.T
+            if multiplier != 1.0:
+                logits = logits * multiplier
+            if cap:
+                logits = torch.tanh(logits / cap) * cap
+            logprobs = torch.log_softmax(logits.double(), dim=-1)
+            block = targets[row:row + SCORE_ROWS]
+            top = logprobs.topk(top_k, dim=-1)
+            found.append((logprobs.gather(1, block[:, None])[:, 0].cpu(), top.indices.cpu(), top.values.cpu()))
+        return tuple(torch.cat(part) for part in zip(*found))
+
+
+def reference_of(model, device="cuda", **options):
+    """The reference of a checkpoint: StreamingReference, or for a model that writes canvases (canvas_length in its
+    config) canvases.CanvasReference, whose scores are of noised canvases."""
+    if canvas_length(_model_config(model)):
+        from .canvases import CanvasReference
+        return CanvasReference(model, device, **options)
+    return StreamingReference(model, device, **options)
+
+
+def scores_identity(prepared, top_k):
+    """The identity a run asks of the stored scores of `prepared`'s quality texts (fixed.load): every key a reference
+    writes that does not depend on the machine it ran on."""
+    from . import fixed
+    canvas = prepared.get("canvases")
+    return {"model_sha256": prepared["model"]["sha256"], "reference": REFERENCE_VERSION,
+            **({"canvas": canvas_identity(canvas["length"])} if canvas else {}),
+            **fixed.identity(fixed.texts(prepared), top_k, prepared["valid_vocab"])}
+
+
+def canvas_identity(length):
+    """What the scores of noised canvases of `length` tokens depend on besides the texts."""
+    from crit_core.canvas import SHARE
+    return {"length": length, "noise": SHARE}
+
+
+def _prompts(reference, names, layout):
+    """score_texts' prompt lengths of the texts `names` (layout: {text id: (set, prompt tokens)}), for a reference that
+    scores canvases, which begin anew where a text's prompt ends."""
+    return {"prompts": [layout[name][1] for name in names]} if reference.canvas else {}
 
 
 def logit_multiplier(config):
@@ -1909,7 +1970,8 @@ def store_texts(reference, texts, top_k, valid_vocab, data, model_sha, log=print
         started = time.time()
         rows = reference.score_texts([texts[name][0] for name in names], top_k, valid_vocab,
                                      Path(data) / store / "scratch", log=log,
-                                     long={i for i, name in enumerate(names) if texts[name][1]}, check=check)
+                                     long={i for i, name in enumerate(names) if texts[name][1]}, check=check,
+                                     **_prompts(reference, names, layout))
         size = fixed.write(data, identity, {name: (target.tolist(), top.tolist(), values.tolist())
                                             for name, (target, top, values) in zip(names, rows)}, store)
         out = {"method": "scored", "seconds": round(time.time() - started, 1), "positions": positions, "bytes": size}
@@ -1955,7 +2017,7 @@ def store_spread(reference, texts, top_k, valid_vocab, data, identity, rule, lay
         + (f" (the {len(later)} of at least {int(probe['below_tokens']):,} tokens only if their spread is not tiny)"
            if later else ""))
     rows = _spread_rows(reference, {name: long_texts[name] for name in first}, top_k, valid_vocab, data, store, log,
-                        check)
+                        check, layout)
     sets = _spread_sets(rows, fixed.load(data, identity, store), layout)
     skipped = []
     if later:
@@ -1967,7 +2029,7 @@ def store_spread(reference, texts, top_k, valid_vocab, data, identity, rule, lay
         else:
             log(f"reference spread: not tiny on the probed sets; {len(later)} more text(s) scored again")
             rows.update(_spread_rows(reference, {name: long_texts[name] for name in later}, top_k, valid_vocab, data,
-                                     store, log, check))
+                                     store, log, check, layout))
             sets = _spread_sets(rows, fixed.load(data, identity, store), layout)
     for name, row in sets.items():
         log(f"reference spread {name}: KLD mean {row['kld_mean']:.2e}, p99 {row['kld_p99']:.2e}, "
@@ -1979,22 +2041,25 @@ def store_spread(reference, texts, top_k, valid_vocab, data, identity, rule, lay
     return "probed" if skipped else "scored"
 
 
-def _scored(reference, texts, top_k, valid_vocab, scratch, log, check):
+def _scored(reference, texts, top_k, valid_vocab, scratch, log, check, layout):
     """{text id: rows} of `texts` ({id: (ids, long)}) scored by `reference` (score_texts), the long ones with chunked
-    attention: every pass after the exact one (the spread's, the allowance's, the baseline's, a canary's)."""
+    attention, layout {id: (set, prompt tokens)}: every pass after the exact one (the spread's, the allowance's, the
+    baseline's, a canary's)."""
     names = list(texts)
     rows = reference.score_texts([texts[name][0] for name in names], top_k, valid_vocab, scratch, log=log,
-                                 long={i for i, name in enumerate(names) if texts[name][1]}, check=check)
+                                 long={i for i, name in enumerate(names) if texts[name][1]}, check=check,
+                                 **_prompts(reference, names, layout))
     return dict(zip(names, rows))
 
 
-def _spread_rows(reference, texts, top_k, valid_vocab, data, store, log, check):
+def _spread_rows(reference, texts, top_k, valid_vocab, data, store, log, check, layout):
     """{text id: rows} of `texts` ({id: (ids, long)}) scored with TF32 matmuls (store_spread)."""
     torch = reference.torch
     previous = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     try:
-        return _scored(reference, texts, top_k, valid_vocab, Path(data) / store / "scratch-spread", log, check)
+        return _scored(reference, texts, top_k, valid_vocab, Path(data) / store / "scratch-spread", log, check,
+                       layout)
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
 
@@ -2059,8 +2124,8 @@ def store_allowance(model, data, texts, top_k, valid_vocab, identity, layout, de
     log(f"reference allowance: the texts scored again with the activations quantized as the checkpoint declares "
         f"({', '.join(declared)})")
     try:
-        rows = _scored(StreamingReference(model, device, declared_activations=True), texts, top_k, valid_vocab,
-                       Path(data) / STORE / "scratch-allowance", log, check)
+        rows = _scored(reference_of(model, device, declared_activations=True), texts, top_k, valid_vocab,
+                       Path(data) / STORE / "scratch-allowance", log, check, layout)
     except SchemeError as error:
         fixed.write_allowance(data, allowance_identity, {"unsupported": str(error), "sets": {}})
         log(f"reference allowance: not measured ({error})")
@@ -2100,8 +2165,8 @@ def store_baseline(model, data, texts, top_k, valid_vocab, identity, layout, rul
     stored, started = fixed.load(data, identity), time.time()
     log(f"reference baseline: the texts scored again in {dtype}, the checkpoint's own 16-bit dtype")
     try:
-        rows = _scored(StreamingReference(model, device, dtype=dtype), texts, top_k, valid_vocab,
-                       Path(data) / STORE / "scratch-baseline", log, check)
+        rows = _scored(reference_of(model, device, dtype=dtype), texts, top_k, valid_vocab,
+                       Path(data) / STORE / "scratch-baseline", log, check, layout)
     except SchemeError as error:
         fixed.write_beside(data, fixed.BASELINE, baseline_identity, {"dtype": dtype, "sets": {}, "unsupported": str(error)})
         log(f"reference baseline: not measured ({error})")
@@ -2142,9 +2207,9 @@ def store_canaries(model, data, texts, top_k, valid_vocab, identity, layout, log
         started = time.time()
         log(f"reference canary {name}: the texts scored again by a deliberately broken forward")
         try:
-            broken = StreamingReference(model, device, canary=name)
+            broken = reference_of(model, device, canary=name)
             rows = None if broken.canary_applies is False else _scored(
-                broken, texts, top_k, valid_vocab, Path(data) / STORE / f"scratch-{name}", log, check)
+                broken, texts, top_k, valid_vocab, Path(data) / STORE / f"scratch-{name}", log, check, layout)
             applies = broken.canary_applies
         except SchemeError as error:
             found[name] = {"status": "unsupported", "reason": str(error), "sets": {}}
@@ -2207,7 +2272,7 @@ def _score_data(model, data, log=print, check=lambda: None, allowance=True, base
         raise SystemExit(f"{model} is not the checkpoint {data} was prepared from: the reference is that checkpoint")
     layout = {t["id"]: (t["set"], len(t["prompt_ids"])) for t in prepared["quality"]}
     texts, top_k, vocab = fixed.texts(prepared), protocol["quality"]["top_k"], prepared["valid_vocab"]
-    reference = StreamingReference(model)
+    reference = reference_of(model)
     out = store_texts(reference, texts, top_k, vocab, data, prepared["model"]["sha256"], log=log,
                       check=check, spread=protocol["quality"].get("spread"), layout=layout,
                       budget=protocol["quality"]["thresholds"])

@@ -256,6 +256,13 @@ def reply_text(delta):
     return "".join(parts)
 
 
+def canvas_passes(telemetry):
+    """The passes over each canvas of a reply, as crit serve's telemetry reports them for a model that writes canvases;
+    None without them."""
+    passes = (telemetry or {}).get("passes")
+    return passes if isinstance(passes, list) and passes and all(type(p) is int and p > 0 for p in passes) else None
+
+
 class ChatEngine:
     def __init__(self, server, context):
         self.server = server
@@ -420,6 +427,10 @@ class ChatEngine:
             drafted = (telemetry or {}).get("drafted")
             if isinstance(drafted, list) and len(drafted) == len(accepted) and all(type(d) is int for d in drafted):
                 out["drafted"] = drafted
+        # The passes over each canvas of a model that writes canvases, its rounds.
+        passes = canvas_passes(telemetry)
+        if passes:
+            out.update(passes=passes, rounds=sum(passes))
         out.update({key: telemetry[key] for key in ("verify_ms", "draft_ms", "prefill_ms")
                     if isinstance((telemetry or {}).get(key), (int, float))})
         # The decode's routed expert reads and those its device cache served (protocol headroom.tiers).
@@ -435,7 +446,8 @@ class ChatEngine:
                                 "top": [[name(a), a.get("logprob")] for a in e.get("top_logprobs") or []]}
                                for e in entries]
             try:   # the same reply as reply() gives it, ids by bytes, for the honesty check of a long reply
-                out["reply"] = self._reply_rows(entries, finish, logprobs, usage)
+                out["reply"] = {**self._reply_rows(entries, finish, logprobs, usage),
+                                **({"passes": passes} if passes else {})}
                 served_ids = self.served_ids(prompt, messages, tools, usage)
                 if served_ids != prompt:
                     out["reply"]["prompt_ids"] = served_ids
@@ -506,7 +518,8 @@ class ChatEngine:
     def reply(self, prompt, max_new_tokens, top_k):
         """A quality prompt's greedy reply with the log-probabilities the server reports for each token (protocol
         quality.rule): {"tokens", "logprobs", "top": [[id, logprob], ...] per token, "finish_reason",
-        "prompt_tokens"}. An alternative whose bytes are no token of the model is left out of "top"."""
+        "prompt_tokens"}, and "passes" (over each canvas) of a model that writes canvases. An alternative whose bytes
+        are no token of the model is left out of "top"."""
         prompt = list(prompt)
         messages, tools = self.messages(prompt)
         url = self.server.url
@@ -525,7 +538,9 @@ class ChatEngine:
         entries, finish = (choice.get("logprobs") or {}).get("content"), choice.get("finish_reason")
         if not entries:
             raise RuntimeError(f"{url} returned no logprobs: it must support logprobs and top_logprobs")
-        return {**self._reply_rows(entries, finish, top_k, usage), "timing": timing}
+        passes = canvas_passes(response.get("crit_telemetry"))
+        return {**self._reply_rows(entries, finish, top_k, usage), "timing": timing,
+                **({"passes": passes} if passes else {})}
 
     def _reply_rows(self, entries, finish, top_k, usage):
         """{"tokens", "logprobs", "top": [[id, logprob], ...] per token, "finish_reason", "prompt_tokens"} of a

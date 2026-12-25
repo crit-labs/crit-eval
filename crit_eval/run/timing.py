@@ -30,7 +30,13 @@ def _timed(call, prompt, output_tokens, expected=None, keep=()):
         raise RuntimeError(f"replay emitted a token different from the pinned continuation at position {diverge}")
     first = next(t for t, chunk in deliveries if chunk)
     prompt_tokens = len(prompt) if served is None else int(served["prompt_tokens"])
-    sample = metrics.speed_sample(prompt_tokens, count, started, first, deliveries[-1][0], result.get("rounds"))
+    passes = result.get("passes")   # per canvas, of a model that writes canvases (protocol canvases)
+    if passes:
+        sample = metrics.canvas_sample(prompt_tokens, count, started, first, deliveries[-1][0], sum(passes),
+                                       result.get("prefill_ms"))
+        sample["passes"] = list(passes)
+    else:
+        sample = metrics.speed_sample(prompt_tokens, count, started, first, deliveries[-1][0], result.get("rounds"))
     sample["chunk_gaps"] = chunk_gaps([t for t, chunk in deliveries if chunk])
     if served is not None:
         sample["served"] = served

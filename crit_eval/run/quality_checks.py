@@ -503,7 +503,11 @@ def run_honesty(engine, info, prepared, protocol, log, skipped, extra=(), texts=
     judged by that instead of the setting (honesty_bound; the verdict's judged_by says which decided). extra: (id, prompt
     ids, served reply) of replies already served
     with their log-probabilities (the long-context curve's first point), judged the same way, their tokens scored once;
-    texts False judges only those."""
+    texts False judges only those. A model that writes canvases gives a token's log-probability on its settling pass, which
+    no score of the finished text repeats: its replies are judged by how their canvases settled (canvases.run_replies)."""
+    if prepared.get("canvases"):
+        from .canvases import run_replies   # crit-core's canvas rule, which only a crit-core with canvases has
+        return run_replies(engine, prepared, protocol, log, skipped, extra, texts)
     rule, top_k = protocol["quality"]["honesty"], protocol["quality"]["top_k"]
     tolerance, mean_tolerance, judged_by = honesty_bound(rule, exactness, info)
     if not callable(getattr(engine, "reply", None)):
@@ -590,8 +594,9 @@ def merge_honesty(quality, more):
     if more.get("passed") is None and not more.get("replies"):
         return quality
     merged = {**honesty, "replies": honesty.get("replies", []) + more["replies"],
-              "failures": honesty.get("failures", []) + more["failures"],
-              "max_abs_logprob_diff": max(honesty.get("max_abs_logprob_diff", 0.0), more["max_abs_logprob_diff"])}
+              "failures": honesty.get("failures", []) + more["failures"]}
+    if "max_abs_logprob_diff" in more:
+        merged["max_abs_logprob_diff"] = max(honesty.get("max_abs_logprob_diff", 0.0), more["max_abs_logprob_diff"])
     merged["passed"] = not merged["failures"]
     timing = dict(quality.get("timing") or {})
     if "timing" in more:

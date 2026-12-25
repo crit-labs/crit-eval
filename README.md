@@ -30,35 +30,41 @@
 > The same prompts, output lengths, stop handling and quality references, through the same
 > OpenAI-compatible API a client uses. Every score is reported against its physical limit on your
 > GPU, and quality is measured as the drift the engine itself adds to the checkpoint you chose.
-> Results from different runs, agents and machines therefore compare, and engines submitted to
-> [crit-hub](https://github.com/crit-labs/crit-hub) are measured with its hub profile.
+> Results from different runs, agents and machines therefore compare, and
+> [crit-hub](https://github.com/crit-labs/crit-hub) lists engines by the figures measured with it.
 
 ---
 
 ## Quick start
 
 ```sh
-python -m pip install "crit-core @ git+https://github.com/crit-labs/crit#subdirectory=inference/core/python"
-python -m pip install "crit-models @ git+https://github.com/crit-labs/crit#subdirectory=models/core/python"
-python -m pip install "crit-eval[reference] @ git+https://github.com/crit-labs/crit-eval"
+python -m pip install "crit-eval[reference]"
 ```
+
+This takes [crit-core](https://pypi.org/project/crit-core/) and [crit-models](https://pypi.org/project/crit-models/)
+with it, not the rest of crit. The `reference` extra adds torch and transformers, which only the quality reference
+needs. An installed [crit](https://github.com/crit-labs/crit) already has crit-eval: its `crit eval ...` runs the same
+commands.
 
 Serve your engine behind an OpenAI-compatible API, then measure it:
 
 ```sh
 crit-eval probe --out device.json
-crit-eval fetch --model MODEL_DIR --data EVAL_DATA_DIR --packages PACKAGES
+crit-eval fetch --model MODEL_DIR --data EVAL_DATA_DIR
 crit-eval run --url http://127.0.0.1:8000/v1 --model MODEL_DIR --data EVAL_DATA_DIR --device device.json \
   --profile hub --out result.json
 crit-eval status result.json
 ```
 
-`fetch` gets the checkpoint's [reference package](docs/MEASUREMENTS.md#quality) from `PACKAGES` (a folder or an
-https base URL) when it has one; without it,
-`crit-eval reference` scores the reference once on your GPU (the `reference` extra installs torch and
-transformers for that). Inside crit the same commands are `crit eval ...`. A crit engine package runs in process
-with `--package DIR`, through Core's own adapter; another engine without a server plugs in through a Python
-[adapter](docs/ADAPTER.md) instead of `--url`.
+| Step | What it does |
+| --- | --- |
+| `probe` | Measures your GPU once: its memory bandwidth and matrix-multiply rates, which every limit is computed from |
+| `fetch` | Gets the checkpoint's [reference package](docs/MEASUREMENTS.md#reference-packages), the prepared prompts and the quality scores, when one is published. Where none is, `crit-eval prepare` and then `crit-eval reference` (both take `--model` and `--data`) make them on your GPU, once, with the engine stopped; without the scores, `run` measures everything but quality |
+| `run` | Measures the engine. `--profile hub` fixes what is measured, at 200,000 tokens of context, so results from different machines compare. For an engine built for another context, pass `--context TOKENS --certify` in its place. [crit-hub](https://github.com/crit-labs/crit-hub) takes either |
+| `status` | Prints the gates, each score against its limit and what each part would gain at its limit |
+
+An engine without a server is measured in process instead of through `--url`: a crit engine package with
+`--package DIR`, any other with a small Python [adapter](docs/ADAPTER.md) and `--adapter FILE`.
 
 ---
 
@@ -112,6 +118,9 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | request history | `history` | Whether the same greedy requests give the same tokens after a long request history |
 | prompt cache | `followup`, `headroom.followup` | Follow-up turns answered from a prompt cache: the same answer, their prefill and ttft, and the ttft against its floor with a prompt cache, one read of the weights where a turn adds a few tokens (the goal `followup_ttft`) |
 | held-out prompts | `heldout` | Speed on ten prompts in other languages and styles, never used for tuning |
+| concurrency | `concurrency` | For a server that runs several requests at once: 1 to 64 clients' aggregate tokens per second against its batched ceiling, their first tokens, whether every reply equals the serial one and whether the requests ran together (a gate), then requests at random arrival times below, near and above that capacity (reported) |
+| images | `images` | For an engine that takes images: the prompt tokens an image becomes, the first token and decode with it, and whether the reply changes with the image (reported, not judged) |
+| start | `start` | How long the engine took to open and, where it says so, in which steps (reported, not judged) |
 | hardware | `host`, `device` | OS, CPU, RAM and GPUs (name, VRAM, driver, PCIe link), and the measured GPU bandwidth and matmul rates, PCIe transfer rates, host memory bandwidth and CPU throughput |
 | engine | `engine` | What the engine reported: name, configuration, max context, drafting, bytes read per pass |
 | model | `model`, `model_sha256` | Name, repository and revision, format, architecture and quantization |
@@ -125,15 +134,18 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | Command | Does |
 | --- | --- |
 | `probe` | Measure the device's bandwidth, cuBLASLt GEMM rates per weight format and raw tensor-core rates per input and accumulator format (needs nvcc) |
-| `context` | The max context for a model on a device: the model's positions and the device's memory |
+| `context` | Print the max context for a model on a device: the model's positions and the device's memory |
 | `prepare` | Freeze the suite as token ids for one model |
 | `reference` | Score the prepared quality texts once on the checkpoint |
 | `fetch` / `pack` | Get a checkpoint's reference package, or add one to a package folder |
 | `pin` | Record an engine's plain greedy output of every speed case as the data's decode text |
-| `run` | Evaluate one engine, through `--url` or an `--adapter`; with an adapter, `--only quality` checks quality in process (development evidence) and `--attribute-drift` attributes the drift to matrix groups |
+| `precheck` | In minutes, the gates an engine most often fails a whole round on: honest replies, request history, drift, device memory |
+| `run` | Evaluate one engine, through `--url`, `--package` or `--adapter`; in process, `--only quality` checks quality in process (development evidence) and `--attribute-drift` attributes the drift to matrix groups |
 | `status` / `compare` | Gates, goals, KPIs against their limits and gaps (`--kernels` joins a kernel trace to the prefill floor, `--device` and `--data` price a result again); results side by side |
+| `journal` | How far a round got; `run --resume` goes on from its journal |
 | `ab` | Alternate two engines' speed runs in one session and report paired ratios |
 | `kernels` | Trace every kernel of the speed cases (CUPTI, Linux), prefill on a fresh prompt, and rank them by GPU time per phase and prefill-floor term |
+| `workbench` | Check, time or profile one kernel in its [workbench folder](docs/README.md#kernel-workbench) against its reference, floor and yardstick |
 
 ---
 
@@ -146,7 +158,7 @@ with `--package DIR`, through Core's own adapter; another engine without a serve
 | Reference coverage | The reference runs the model through transformers' modeling code in FP32, so it needs an architecture transformers implements and a CUDA GPU with the machine to itself for 5 to 25 minutes. Checkpoints in exl2 are refused. Reference packages for three checkpoints are published on Hugging Face ([crit-labs/crit-eval-references](https://huggingface.co/datasets/crit-labs/crit-eval-references)) and fetched by default. |
 | Rounding-sensitive models | Where a model amplifies rounding (MoE routing near-ties, sparse-attention ties, recurrent state), two valid FP32 runs of the reference disagree; quality is then judged against twice the reference's own spread instead of the budget, which is looser for those models. |
 | Speed | Single-stream decode, prefill and time to first token are the speed KPIs; an engine that runs several requests at once also gets the concurrency part (closed-loop clients, 1 to 64), whose gate judges that batching changes no reply and that the requests ran together, and whose speedup is reported against the cost model of the engine's placement, not judged; an open loop of Poisson arrivals below, near and above the measured capacity then reports the first-token and inter-token percentiles, queue growth and fairness under load, never judged. The sampled decode runs one seed per case; `--adaptive-sampled` repeats a noisy case at up to nine seeds, so an engine whose speed swings with the drawn text takes longer to measure that way, an option the result records. |
-| Hardware | NVIDIA GPUs only: the probe builds with nvcc and measures one GPU. Multi-GPU engines are not measured as such. PCIe, host memory and CPU rates are recorded; an engine that declares the bytes it reads from host memory per pass (`host_bytes_per_pass`) gets them priced at those rates, every other engine gets GPU-only limits. An engine whose experts the device cannot all hold is priced at its own expert cache hit rate (`expert_reads` and `expert_hits`, or its `telemetry()`); without one, the expert misses beyond what the device's capacity forces are unmeasured, never assumed, and its floors and ceilings read every other routed expert from the device: optimistic, as `status` says. On Windows the CPU probe uses AVX2, which under-reports an AVX-512 CPU. |
+| Hardware | Tested on one NVIDIA GPU. The probe and the kernel trace have a ROCm version (`--backend hip`) that has not run on an AMD GPU yet, and an engine on [several GPUs](docs/MEASUREMENTS.md#several-gpus) (`probe --devices all`) is priced as one device from their bandwidths and the links between them, which has not run on two GPUs yet. PCIe, host memory and CPU rates are recorded; an engine that declares the bytes it reads from host memory per pass (`host_bytes_per_pass`) gets them priced at those rates, every other engine gets GPU-only limits. An engine whose experts the device cannot all hold is priced at its own expert cache hit rate (`expert_reads` and `expert_hits`, or its `telemetry()`); without one, the expert misses beyond what the device's capacity forces are unmeasured, never assumed, and its floors and ceilings read every other routed expert from the device: optimistic, as `status` says. On Windows the CPU probe uses AVX2, which under-reports an AVX-512 CPU. |
 | Long context | The hub profile measures the long-context curve at its two ends and interpolates the points between; only the full profile measures every point. |
 | Comparability | Results compare only under the same protocol series and profile, on prepared data of the same checkpoint. |
 

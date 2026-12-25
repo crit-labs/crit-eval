@@ -86,13 +86,12 @@ def quality_item(engine, info, prepared, protocol, data, mode, budget, log, mode
     round scores the long sets only from stage 2 on, so an engine whose approximations drift at depth (fewer routed
     experts, a narrower KV) otherwise fails quality most of an hour into a round."""
     from ..quality import fixed
-    from ..quality.reference import REFERENCE_VERSION
+    from ..quality.reference import scores_identity
     from .quality_checks import (baseline_budgets, quality_thresholds, run_quality, stored_allowance,
                                  stored_qualification, stored_spread)
     if not callable(getattr(engine, "score", None)):
         return _item("precheck_quality", "unverified", "the engine scores no text")
-    identity = {"model_sha256": prepared["model"]["sha256"], "reference": REFERENCE_VERSION,
-                **fixed.identity(fixed.texts(prepared), protocol["quality"]["top_k"], prepared["valid_vocab"])}
+    identity = scores_identity(prepared, protocol["quality"]["top_k"])
     reference = fixed.load(data, identity)
     if reference is None:
         return _item("precheck_quality", "unverified", "the data holds no reference scores (crit eval reference)")
