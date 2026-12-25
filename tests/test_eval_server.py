@@ -225,7 +225,8 @@ class FakeChat(BaseHTTPRequestHandler):
                   "logprobs": None if shape.get("none") else {"content": content}}
         usage = {"prompt_tokens": len(ids(body["messages"])) + shape.get("prompt_offset", 0),
                  "completion_tokens": len(content), **self.server.usage}
-        data = json.dumps({"choices": [choice], "usage": usage}).encode()
+        data = json.dumps({"choices": [choice], "usage": usage,
+                           **({"crit_telemetry": self.server.telemetry} if self.server.telemetry else {})}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -459,6 +460,32 @@ class ChatServerTests(unittest.TestCase):
         gate = next(g for g in result["status"]["gates"] if g["name"] == "speculative_match")
         self.assertEqual(gate, {"name": "speculative_match", "state": "unmeasured",
                                 "detail": "the served package declares no plain decoding (chat-plain-v1)"})
+
+    def test_a_model_that_writes_canvases_is_measured_by_its_passes(self):
+        # Every reply is one canvas of 3 passes, its text in one piece: decode from the engine's prefill on, no draft,
+        # no sampling check, and in place of the honesty check whether each canvas settled.
+        rule = {"length": 256, "max_denoising_steps": 5, "t_min": 0.4, "t_max": 0.8, "stability_threshold": 1,
+                "confidence_threshold": 0.005}
+        prepared = json.loads((self.data / "prepared.json").read_text())
+        (self.data / "prepared.json").write_text(json.dumps({**prepared, "canvases": rule}))
+        write_store(self.data)
+        self.assertIsNone(fixed.load(self.data, reference.scores_identity({**prepared, "canvases": rule}, 16)))
+        index = json.loads((self.data / fixed.STORE / "index.json").read_text())
+        index["identity"]["canvas"] = reference.canvas_identity(256)
+        (self.data / fixed.STORE / "index.json").write_text(json.dumps(index))
+        self.server.one_piece = self.server.real_usage = True
+        self.server.telemetry = {"tokens_per_round": 4.0, "prefill_ms": 0.0, "passes": [3]}
+        result = self.run_eval(("speed", "quality", "speculative_match"), speculative_match="required")
+        sample = result["speed"]["cases"]["chat"]["samples"][0]
+        self.assertEqual((sample["rounds"], sample["passes"], sample["tokens_per_round"]), (3, [3], 4.0))
+        self.assertGreater(sample["decode_tps"], 0)
+        self.assertFalse(result["engine"]["speculative"])
+        self.assertEqual(result["sampling_check"]["status"], "not applicable")
+        honesty = result["quality"]["honesty"]
+        self.assertEqual((honesty["passed"], honesty["canvases"], honesty["passes_per_canvas"]), (False, rule, 3))
+        self.assertEqual([c["settled"] for c in honesty["replies"][0]["canvases"]], [False])
+        self.assertIn("canvas 1 gave its tokens after 3 of at most 5 passes", honesty["failures"][0])
+        self.assertNotIn("sampling", {g["name"] for g in result["status"]["gates"]})
 
     def test_a_reply_streamed_in_one_piece_has_no_decode_speed(self):
         self.server.one_piece = True
@@ -822,6 +849,8 @@ class ChatServerTests(unittest.TestCase):
         texts = fixed.texts(json.loads((self.data / "prepared.json").read_text()))
 
         class Reference:
+            canvas = None
+
             def __init__(self, model):
                 self.model = model
                 # The spread pass (every text, protocol quality.spread) switches TF32 on and back.
@@ -844,7 +873,7 @@ class ChatServerTests(unittest.TestCase):
                          Rows([[-0.1] * top_k] * (len(ids) - 1))) for ids in found]
         # "source" names no checkpoint on disk, and sixteen_bit_dtype fails fast on one it cannot read: this one
         # declares no 16-bit dtype, so its baseline is recorded as missing.
-        with patch.object(reference, "StreamingReference", Reference), \
+        with patch.object(reference, "reference_of", Reference), \
                 patch.object(reference, "sixteen_bit_dtype", lambda model: None), \
                 patch.object(reference, "model_identity",
                              lambda model, chat_template=None: {"sha256": "model" if model == "source" else "x"}):

@@ -586,6 +586,7 @@ PROTOCOLS = {
     "crit-eval-v0.10.0": "04cfff4003f55029ded90755029cd37c6413a4507a9d8b45e674d1de0d49ce6e",  # release 0.10.0: the exactness setting strict | relaxed; speculative_match
     "crit-eval-v0.10.2": "dd67c7cc871e8e46092e2e3e12ac0f8a74cd2454b070be7a2ae07f62fa1329e3",  # release 0.10.2: the open loop and image cases, reported
     "crit-eval-v0.10.3": "28c48429130b5431a88f66cc7742ed67a24e3b31f02068ee26e7904bbd4221f9",  # release 0.10.3: relaxed is the default setting
+    "crit-eval-v0.10.5": "081c6dc7124b93a580b30805231aa52de73a20228b97f4d0e3c2d1d0df29bccc",  # release 0.10.5: models that write canvases
 }
 
 
@@ -755,6 +756,18 @@ class CeilingTests(unittest.TestCase):
                 self.assertEqual((out["expert_share"], out["matrices"]), (share, {"fp8": 9}))
                 missing = headroom.prefill_summary({}, out, {"bf16": 1.0, "fp8": 1.0}, [])["missing"]
                 self.assertEqual(missing, [] if share else [ceiling.UNROUTED])
+
+    def test_experts_stacked_in_one_parameter_count_as_their_matrices(self):
+        # A module that holds its experts as one 3-D parameter stores it under the parameter's own name, no `.weight`.
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory)
+            write_safetensors(model / "model.safetensors", {
+                "model.layers.0.experts.down_proj": {"dtype": "BF16", "shape": [8, 32, 64], "data_offsets": [0, 32768]}})
+            (model / "config.json").write_text(json.dumps(
+                {"num_hidden_layers": 1, "num_experts": 8, "num_experts_per_tok": 2}))
+            out = ceiling.model_ceiling(model)
+        self.assertEqual(out["matmul_flops_per_token"], {"bf16": 2 * 2 * 32 * 64})
+        self.assertEqual(out["matrices"], {"bf16": 8})
 
     def test_exl2_checkpoints_are_refused_and_exl3_matrices_counted(self):
         trellis = {"model.layers.0.mlp.up_proj.trellis": {"dtype": "I16", "shape": [4, 4, 64],

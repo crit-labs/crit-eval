@@ -39,13 +39,12 @@ split ([memory tiers](MEASUREMENTS.md#memory-tiers)). Fixed state is the
 linear-attention recurrence (FP32 state, BF16 convolution window) and sliding-window KV. The KV
 cache stays on the device because decode reads all of it every pass.
 
-The `context` section of [protocol.json](../crit_eval/protocol.json) fixes the KV precision (FP8),
-the 3 GiB reserve and the rounding. `--context-reserve-gib` (or `context_reserve_gib` in
-`settings.toml`) replaces the reserve and `--vram-headroom-gib` (`vram_headroom_gib`) the
-headroom. A larger reserve trades context for speed techniques such as faster weight layouts,
-draft copies and device-resident tables. A run freezes the max context as its `kv_tokens` when
-its request names the device ([run records](https://github.com/crit-labs/crit/blob/main/docs/RUN_RECORDS.md#request)); an explicit
-`kv_tokens` overrides it.
+The `context` section of [protocol.json](../crit_eval/protocol.json) fixes the KV precision (FP8), the 3 GiB reserve and
+the rounding. `--context-reserve-gib` (or `context_reserve_gib` in `settings.toml`) replaces the reserve and
+`--vram-headroom-gib` (`vram_headroom_gib`) the headroom. A larger reserve trades context for speed techniques such as
+faster weight layouts, draft copies and device-resident tables. A run freezes the max context as its `kv_tokens` when
+its request names the device ([run records](https://github.com/crit-labs/crit/blob/main/docs/RUN_RECORDS.md#request));
+an explicit `kv_tokens` overrides it.
 
 `settings.toml` is the crit project's that crit names in `CRIT_PROJECT`: crit run's `--project`, and for `crit eval`
 crit's checkout or, for a crit installed without a checkout, the folder it runs in. Without one, crit-eval reads its
@@ -64,30 +63,28 @@ unmeasured.
   floors price the set as one device by the faster split of the weights across it
   ([measurements](MEASUREMENTS.md#several-gpus)).
 - **Capacity gate:** `max_context` is at least the requirement and a request filling it completes.
-- **Long-context curve:** after speed and quality, one greedy request per point fills the context (it times the
-  point's first token and has retrieval judged on its reply), then one sampled request on the same prompt at the
-  prepared sampling (seed 1, servable from a prompt cache) times the point's decode, since decode speed is sampled
-  decode (from v0.8.0; the greedy decode stays beside it as `greedy`, comparison only). The requests fill the context,
-  prompt plus 256 output tokens, at powers of two from 32,768 below the requirement, each filling
-  the share of its point the run draws ([prompt-length jitter](MEASUREMENTS.md#prompt-length-jitter),
-  80-100%, recorded as the point's `filled_context`), and at the requirement, filled exactly. Each prompt is the retrieval check's archive, suite filler text
-  ([long.json](../crit_eval/suite/long.json)) cut to fit with three retrieval facts in it (at 2%, 50%
-  and 97%), and `retrieval.curve_user`'s request: list the facts, then summarize the archive in
-  detail. Every prompt is chat messages that an engine behind a server is sent too. Each point
-  times the engine's own reply, so `context_decode` compares between results of the same
-  requirement, and judges retrieval on it: one prefill of each long prompt serves both. The facts
-  are framed as part of the archive the user asks about: inside an agent's file reads a model may
-  take a request for "secret identifiers" for a prompt injection and refuse. Prefilling the
-  longest points can take minutes.
-- **Retrieval gate:** every curve point is a retrieval point, judged on its reply. Each of
-  4,096, 32,768 and 131,072 tokens below the requirement that the curve does not reach (4,096
-  always) gets one greedy request of its own (64 output tokens) after the curve, prompt plus
-  output filling it: suite text with the three facts at 2%, 50% and 97% of it, then a question
-  asking for all of them. The output up to its first stop token, decoded with the token strings
-  `prepare` records, must contain every answer verbatim. A retrieval request of its own is judged
-  on its text, so it may be served from a prompt cache (its cached tokens are recorded); every
-  timed request still prefills. Capacity shows the engine holds the context; retrieval that it
-  still reads all of it correctly. A point it cannot serve fails.
+- **Long-context curve:** after speed and quality, one greedy request per point fills the context (it times the point's
+  first token and has retrieval judged on its reply), then one sampled request on the same prompt at the prepared
+  sampling (seed 1, servable from a prompt cache) times the point's decode, since decode speed is sampled decode (the
+  greedy decode stays beside it as `greedy`, comparison only). The requests fill the context, prompt plus 256 output
+  tokens, at powers of two from 32,768 below the requirement, each filling the share of its point the run draws
+  ([prompt-length jitter](MEASUREMENTS.md#prompt-length-jitter), 80-100%, recorded as the point's `filled_context`), and
+  at the requirement, filled exactly. Each prompt is the retrieval check's archive, suite filler text
+  ([long.json](../crit_eval/suite/long.json)) cut to fit with three retrieval facts in it (at 2%, 50% and 97%), and
+  `retrieval.curve_user`'s request: list the facts, then summarize the archive in detail. Every prompt is chat messages
+  that an engine behind a server is sent too. Each point times the engine's own reply, so `context_decode` compares
+  between results of the same requirement, and judges retrieval on it: one prefill of each long prompt serves both. The
+  facts are framed as part of the archive the user asks about: inside an agent's file reads a model may take a request
+  for "secret identifiers" for a prompt injection and refuse. Prefilling the longest points can take minutes.
+- **Retrieval gate:** every curve point is a retrieval point, judged on its reply. Each of 4,096, 32,768 and 131,072
+  tokens below the requirement that the curve does not reach (4,096 always) gets one greedy request of its own (64
+  output tokens) after the curve, prompt plus output filling it: suite text with the three facts at 2%, 50% and 97% of
+  it, then a question asking for all of them. The output up to its first stop token, decoded with the token strings
+  `prepare` records, must contain every answer verbatim. A reasoning model may think first: an engine whose package ends
+  reasoning at a budget (`chat-thinking-budget-v1`) gets 128 tokens for it on every request retrieval judges, and the
+  reply without its reasoning is judged. A retrieval request of its own is judged on its text, so it may be served from
+  a prompt cache (its cached tokens are recorded); every timed request still prefills. Capacity shows the engine holds
+  the context; retrieval that it still reads all of it correctly. A point it cannot serve fails.
 - **Long-context goals:** `context_decode` is the geometric mean of decode tok/s over the points
   against their floors (pass floor with the KV read at that context, plus draft steps at their
   floor, at the measured tokens per round). `context_ttft` is the geometric mean TTFT against

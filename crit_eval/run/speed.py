@@ -408,6 +408,9 @@ def run_sampling_check(engine, info, prepared, protocol, log, checked=None):
     settings = prepared.get("sampling")
     if not hasattr(engine, "generate_sampled") or settings is None:
         return {"status": "unsupported", "reason": "the engine cannot sample"}
+    if prepared.get("canvases"):
+        return {"status": "not applicable", "reason": "a model that writes canvases gives a canvas's most likely tokens "
+                                                      "once it settles: no token is a draw from its reported law"}
     top = int(rule["top_logprobs"])
     rows, cases, sources, skipped = [], {}, set(), {}
     for case in prepared["speed"]:
@@ -566,7 +569,8 @@ def run_speculative_match(module, model, config, prepared, speed, log, mode="rep
 def drafts(speed):
     """Whether any measured speed case decoded more than one token per target pass. The first token comes from the
     prefill's logits, so a plain engine counts one round per later token (n tokens over n - 1 rounds, n / (n - 1)
-    tokens per round); only fewer rounds than that mean accepted drafts."""
-    return any(s.get("rounds") is not None and s["rounds"] < s["output_tokens"] - 1
+    tokens per round); only fewer rounds than that mean accepted drafts, but for a model that writes canvases (passes),
+    whose passes each compute many tokens."""
+    return any(s.get("rounds") is not None and not s.get("passes") and s["rounds"] < s["output_tokens"] - 1
                for c in (speed or {}).get("cases", {}).values() if c.get("status") == "measured"
                for s in c.get("samples", []) if not s.get("warmup"))

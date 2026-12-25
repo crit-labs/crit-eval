@@ -53,6 +53,13 @@ def model_config(model):
     return architecture(source.config() if source else parse_model_config({}))
 
 
+def canvas_tokens(config):
+    """The tokens a model that writes canvases computes together in a pass (its config's canvas_length); None for one
+    that decodes token after token."""
+    value = config.get("canvas_length")
+    return value if type(value) is int and value > 0 else None
+
+
 def expert_share(config):
     """The share of a layer's routed experts one token uses (experts_per_token of the experts, taken as equally sized),
     0.0 for a model that states no routing: its experts then add nothing to a floor, which stays one."""
@@ -115,7 +122,11 @@ def matmul_flops(tensors, file_name="", draft_blocks=(), quantization=None):
             elements = math.prod(tensor.shape)
         else:
             base = next((name[:-len(suffix)] for suffix in PRIMARY if name.endswith(suffix)), None)
-            found = None if base is None or base in seen else stored(tensors, base, quantization)
+            if base is None and stacked and tensor.dtype.startswith(("F", "BF")):   # a stacked parameter, no module's weight
+                base = name
+                found = stored({name + ".weight": tensor}, name, None)
+            else:
+                found = None if base is None or base in seen else stored(tensors, base, quantization)
             # Plain and FP8 weights of other ranks are norms, biases and convolution kernels, not matrices.
             if found is None or (found[0] in ("plain", "fp8") and len(tensor.shape) != 2 and not stacked):
                 continue
@@ -179,6 +190,9 @@ def model_ceiling(model):
         # Core's count of what a token caches (one tensor where keys are values), in BF16.
         out.update(attention_layers=full, attention_flops_per_pair=4 * heads * head_dim * full,
                    kv_bytes_per_token=(config.kv_elements_per_token() or 0) * 2)
+    canvas = canvas_tokens(config)
+    if canvas:
+        out["canvas_length"] = canvas
     linear = config.layer_types.count("linear_attention")
     attention = config.linear
     hv, dk, dv = ((attention.num_value_heads, attention.key_head_dim, attention.value_head_dim) if attention
@@ -339,6 +353,18 @@ def prefill_floor_ms(ceiling, tflops, prompt_tokens, activations=None, cached_to
         out.update(compute_ms=compute, host=host, total_ms=max(compute, host["host_ms"]),
                    bound="host" if host["host_ms"] > compute else "compute")
     return out, []
+
+
+def canvas_floor_ms(ceiling, tflops, context):
+    """The compute floor in ms of a pass over a canvas after `context` tokens (protocol canvases): the canvas's tokens
+    multiply as a prompt's do, each attending what is before the canvas (of the canvas itself half is counted, as of a
+    prompt, and its logits are left out: a floor). None for a model that writes no canvases, or without its rates."""
+    length = (ceiling or {}).get("canvas_length")
+    if not length:
+        return None
+    found, _ = prefill_floor_ms({key: value for key, value in ceiling.items() if key != "tiers"}, tflops,
+                                int(context) + length, cached_tokens=int(context))
+    return found and found["total_ms"]
 
 
 def ttft_floor_ms(ceiling, tflops, bandwidth_gbs, prompt_tokens, bytes_per_pass=None, activations=None,

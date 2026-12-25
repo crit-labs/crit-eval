@@ -78,6 +78,25 @@ def speed_sample(prompt_tokens, n, started, first, last, rounds):
     }
 
 
+def canvas_sample(prompt_tokens, n, started, first, last, passes, prefill_ms=None):
+    """speed_sample of a request to a model that writes canvases, `passes` over them in all: no token comes from the
+    prefill and a whole canvas arrives at once, so its decode covers all n tokens from the end of the prefill on (the
+    engine's own prefill_ms after the request started; without it the request's start, a lower bound of its speed), and
+    its prefill ends there and not at the first token. A round is a pass."""
+    prefill = min((prefill_ms or 0.0) / 1000, last - started)
+    decode = last - started - prefill
+    return {
+        "output_tokens": n,
+        "ttft_ms": (first - started) * 1000,
+        "request_ms": (last - started) * 1000,
+        "prefill_tps": prompt_tokens / prefill if prefill > 0 else None,
+        "decode_tps": n / decode if decode > 0 else None,
+        "rounds": passes,
+        "tokens_per_round": n / passes,
+        "round_ms": decode * 1000 / passes,
+    }
+
+
 def partial_kl(reference_ids, reference_logprobs, engine):
     """A lower bound on KL(reference || engine) from both sides' top-k lists.
 

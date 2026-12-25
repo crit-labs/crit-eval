@@ -75,6 +75,10 @@ EXPERT_HITS = ("expert_reads and expert_hits per request (generate()'s result, c
                "every other routed expert read from the device: optimistic floors")
 
 
+# What the decode ceiling of a model that writes canvases counts (protocol canvases).
+CANVAS_BASIS = "the run's tokens per pass over a canvas"
+
+
 def decode_suite(result):
     """(name, section) of the suite the decode KPI, its headroom, the goals and stop records follow: the sampled
     speed suite when it measured a decode score (crit-eval-v7), else the greedy speed suite."""
@@ -907,6 +911,9 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
                 memory_tiers.decode_host(tiers, engine_rate, engine_source))
     host = priced()
     floor = pass_floor_ms(info.get("bytes_per_pass"), bandwidth_gbs, host)
+    canvas = (ceiling or {}).get("canvas_length")   # a pass computes a canvas of tokens (protocol canvases)
+    if floor and canvas:
+        floor = max(floor, model_ceiling.canvas_floor_ms(ceiling, tflops, 0) or 0.0)
     draft_floor = pass_floor_ms(info.get("draft_bytes_per_step"), bandwidth_gbs)
     kv_per_token = info.get("kv_bytes_per_token") or 0   # the engine's count only (KV_BYTES)
     steps = steps or {}
@@ -925,6 +932,9 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
         if floor:
             row["pass_floor_ms"] = pass_floor_ms(info["bytes_per_pass"] + kv_per_token * _context(case), bandwidth_gbs,
                                                  priced([case]))
+            if canvas:
+                row["pass_floor_ms"] = max(row["pass_floor_ms"], model_ceiling.canvas_floor_ms(
+                    ceiling, tflops, _context(case)) or 0.0)
             if not declared and tiers:
                 row["expert_hit_rate"] = priced([case])["hit_rate"]
             if case.get("round_ms"):
@@ -986,7 +996,8 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
         warnings.append("pass efficiency unmeasured: missing " + ", ".join(lacking))
         missing += lacking
     else:
-        warnings.append(f"model pass {step_ms:.2f} ms is {efficiency:.0%} of its {floor:.2f} ms bandwidth floor")
+        warnings.append(f"model pass {step_ms:.2f} ms is {efficiency:.0%} of its {floor:.2f} ms "
+                        + ("floor" if canvas else "bandwidth floor"))
 
     # Draft cost per step: reported by the adapter, else what a round costs beyond one pass.
     rounds = [c["round_ms"] for c in cases.values() if c.get("round_ms")]
@@ -1025,13 +1036,17 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
         if not curves:
             missing.append("per-round `accepted` counts from generate()")
     elif not info.get("speculative") and floor and cases:
-        # A plain engine decodes one token per model pass: its ceiling is every pass at its bandwidth floor.
-        ceiling_score = metrics.geometric_mean([1000 / row["pass_floor_ms"] for row in cases.values()])
-        projection = {"basis": "one token per pass", "ceiling_score": ceiling_score,
+        # A plain engine decodes one token per model pass: its ceiling is every pass at its bandwidth floor. A canvas
+        # engine's is every pass at its floor, for the tokens a pass gave in the run.
+        gives = [(row.get("tokens_per_round") or 1.0) if canvas else 1.0 for row in cases.values()]
+        ceiling_score = metrics.geometric_mean([n * 1000 / row["pass_floor_ms"] for n, row in zip(gives, cases.values())])
+        projection = {"basis": CANVAS_BASIS if canvas else "one token per pass", "ceiling_score": ceiling_score,
                       "fraction_of_ceiling": score / ceiling_score if score else None}
         if score:
             warnings.append(f"{decode_name} decode score {score:.1f} is {score / ceiling_score:.0%} of its ceiling "
-                            f"{ceiling_score:.1f} (one token per model pass at its bandwidth floor)")
+                            f"{ceiling_score:.1f} ("
+                            + (f"{CANVAS_BASIS}, each at its floor)" if canvas else
+                               "one token per model pass at its bandwidth floor)"))
     if width and info.get("draft_bytes_per_step") is None:
         missing.append("draft_bytes_per_step from the adapter")
     if width and cases and not all(row.get("verify_ms") is not None for row in cases.values()):
@@ -1093,6 +1108,8 @@ def context_summary(info, context, ceiling, tflops, bandwidth_gbs, draft_floor, 
         point_host = priced([point]) if priced else host
         pass_floor = pass_floor_ms(info["bytes_per_pass"] + kv_per_token * reading, bandwidth_gbs, point_host) if info.get(
             "bytes_per_pass") else None
+        if pass_floor is not None:
+            pass_floor = max(pass_floor, model_ceiling.canvas_floor_ms(ceiling, tflops, reading) or 0.0)
         if pass_floor is not None and (not width or draft_floor is not None):
             row["round_floor_ms"] = pass_floor + width * (draft_floor or 0.0)
             row["ceiling_tps"] = (point.get("tokens_per_round") or 1.0) * 1000 / row["round_floor_ms"]
@@ -1243,7 +1260,9 @@ def sampling_gaps(sampled, greedy, score):
     detail = ", ".join(f"{cid} {s['decode_tps']:.1f} vs {g['decode_tps']:.1f} tok/s"
                        + (f" ({s.get('tokens_per_round') or 0:.2f} vs {g.get('tokens_per_round') or 0:.2f} tokens/round)")
                        for cid, (s, g) in pairs.items())
-    return [{"kpi": "decode", "name": "sampled requests decoded as fast as greedy ones (drafts verified by rejection sampling)",
+    canvases = any(sample.get("passes") for case, _ in pairs.values() for sample in case.get("samples") or [])
+    return [{"kpi": "decode", "name": "sampled requests decoded as fast as greedy ones"
+             + ("" if canvases else " (drafts verified by rejection sampling)"),
              "projected_gain": gain, "detail": "sampled vs greedy: " + detail, "case_speedup": factors}]
 
 
@@ -1268,5 +1287,6 @@ def acceptance_gaps(cases, score, width, bound_width, step_ms, draft_ms):
 
 
 def step_ms_from(samples):
-    """Median ordinary one-token step from plain greedy speed samples."""
-    return metrics.median([1000 / s["decode_tps"] for s in samples if s.get("decode_tps")])
+    """Median ordinary step from plain greedy speed samples: one token's, or a pass over a canvas (passes)."""
+    return metrics.median([s["round_ms"] if s.get("passes") else 1000 / s["decode_tps"] for s in samples
+                           if s.get("decode_tps")])

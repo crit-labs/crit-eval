@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crit-eval"
-version = "0.10.4"
+version = "0.10.5"
 description = "crit-eval: one speed, quality and exactness suite that every inference engine runs the same way"
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,10 +16,11 @@ requires-python = ">=3.11"
 # kinds, routed layers, the KV a token adds, the fixed state, which the limits read beside Core's generic fields, and
 # from 0.26.0 the checkpoint view, through which the reference finds the decoder's prefix and output head) and
 # Core's exactness settings (crit_plugins.exactness EXACTNESS_SETTINGS, DEFAULT_EXACTNESS, from crit 0.29.0;
-# relaxed by default, as protocol crit-eval-v0.10.3's default, from 0.32.0). At a
+# relaxed by default, as protocol crit-eval-v0.10.3's default, from 0.32.0) and the canvases a fixed text is scored in
+# (crit_core.canvas, from 0.34.0). At a
 # release both lower bounds are the crit release it ships with. No upper bound: crit pins the crit-eval it ships with,
 # so a new crit-core release needs no crit-eval release.
-dependencies = ["crit-core>=0.32.0", "crit-models>=0.32.0"]
+dependencies = ["crit-core>=0.34.0", "crit-models>=0.34.0"]
 
 [project.optional-dependencies]
 # The reference scores the quality texts on the checkpoint itself (crit-eval reference).

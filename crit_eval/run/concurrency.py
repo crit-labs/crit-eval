@@ -23,7 +23,7 @@ requests see when they do not wait: the first token and the gaps between tokens 
 requests in flight keep growing, and how evenly the server treats them (run_open_loop)."""
 import random
 
-from ..limits.batched import drafted_floor, step_floor
+from ..limits.batched import drafted_floor, step_basis, step_floor
 from ..limits.context import token_text
 from ..limits.tiers import hit_rate
 from ..reports import metrics
@@ -435,6 +435,8 @@ def run_concurrency(engine, info, prepared, protocol, result, required, log, fit
     outputs = {p["id"]: p["request"]["output_tokens"] for p in prompts}
     mean_context = sum(len(p["prompt_ids"]) + outputs[p["id"]] / 2 for p in prompts) / len(prompts)
     terms, bandwidth_gbs, tflops, host = ceiling_inputs() if ceiling_inputs else (None, None, None, None)
+    if (terms or {}).get("canvas_length"):   # protocol canvases: a step gives a row the run's tokens per pass
+        terms = {**terms, "tokens_per_pass": pool_tokens_per_round(result, prompts)}
 
     def ceiling(rows, at, rate=None, source=None):
         """The batched floor of `rows` rows, at `rate` (a level's own measured hit rate) where given, else the run's."""
@@ -444,7 +446,7 @@ def run_concurrency(engine, info, prepared, protocol, result, required, log, fit
     out = {"status": "measured", "max_concurrent_requests": capacity, "planned": planned, "requests_per_client": per,
            "serial_source": serial_source,
            # The ceiling counts one token per row per step: speculation lifts an aggregate above it.
-           "ceiling_basis": "one token per row per step",
+           "ceiling_basis": step_basis(terms),
            # The run's single-stream hit rate the expectations are priced at, for a model with weights off the device.
            **({"hit_rate": host["hit_rate"], "hit_rate_source": host["hit_rate_source"]} if host else {}),
            # Each pool prompt's output tokens: its case's own (protocol requests.cases).

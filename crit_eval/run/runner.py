@@ -22,7 +22,7 @@ from ..limits.tiers import derive as derive_tiers, telemetry_counts
 from ..limits import devices as device_set
 from .pin import load_continuations
 from ..quality.prepare import PREPARED, check_prepared, check_template, model_description
-from ..quality.reference import REFERENCE_VERSION
+from ..quality.reference import scores_identity
 from .adapters import file_sha256, load_adapter, native_identity, open_engine, plain_on_engine
 from .forks import judge_forks
 from .history import compare_followup, compare_history, history_cases, history_outputs, run_followup
@@ -238,8 +238,7 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         except (OSError, ValueError, KeyError):
             pass   # the headers cannot be read here: the prepared count, or none
     continuations = load_continuations(data, prepared)
-    reference_identity = {"model_sha256": prepared["model"]["sha256"], "reference": REFERENCE_VERSION,
-                          **fixed.identity(fixed.texts(prepared), protocol["quality"]["top_k"], prepared["valid_vocab"])}
+    reference_identity = scores_identity(prepared, protocol["quality"]["top_k"])
     reference_scores = fixed.load(data, reference_identity) if "quality" in parts else None
     reference_spread = stored_spread(data, prepared, protocol, reference_identity) if "quality" in parts else None
     # protocol quality.allowance: in speed, the checkpoint's own declared format raises a set's limits.

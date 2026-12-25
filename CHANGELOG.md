@@ -9,6 +9,43 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-25
+
+### Overview
+
+crit-eval 0.10.5 measures models that write canvases (DiffusionGemma, a block-diffusion model): the reference scores the
+noised canvases the engine scores, speed and limits count denoising passes, and a reply is judged by whether its
+canvases settled. The protocol is crit-eval-v0.10.5, in the 0.10 series: no other model's score, gate or stored record
+moves. The limits of a mixture-of-experts checkpoint that stacks its experts in one parameter (Gemma 4) now count them,
+so those models' limits fall, and the reference reads NVIDIA's NVFP4 releases of such models. The measurements page is a
+sixth shorter. crit-eval 0.10.5 ships with crit 0.34.0 and needs crit-core and crit-models 0.34.0 or later.
+
+### Added
+
+- Models that write canvases (`canvas_length` in the config: DiffusionGemma, a block-diffusion model) are measured
+  ([canvas models](docs/MEASUREMENTS.md#canvas-models), protocol `canvases`). The reference scores the noised canvases
+  `crit_core.canvas` defines through transformers' own forward; a round is one denoising pass, and the decode and
+  batched ceilings count the run's tokens per pass over the longer of the weights read and a canvas of arithmetic; the
+  served replies' canvases must have settled by the checkpoint's own rule, in place of the honesty check; the sampling
+  check does not apply. Needs crit-core and crit-models with canvases. The protocol is `crit-eval-v0.10.5`, in
+  the 0.10 series: no other model's figure, gate or limit moves.
+
+### Changed
+
+- Docs: the README installs crit-eval from PyPI and lists `precheck`, `journal` and `workbench`; the guide's stages table
+  is corrected and the protocol's history is a table; docs/MEASUREMENTS.md has a contents table and sections to link to.
+- Docs: docs/MEASUREMENTS.md states today's protocol only; what a protocol version brought is in the table of
+  docs/README.md and in this changelog. It is a sixth shorter, with tables for the figures, formats, modes and checks a
+  reader looks up, and says that the memory tiers and the batched ceiling read the probe's host memory and CPU rates.
+
+### Fixed
+
+- The prefill, time-to-first-token and batched limits left out experts that a checkpoint stacks in one parameter without
+  the `.weight` ending (`experts.gate_up_proj`, `experts.down_proj`: Gemma 4's mixture-of-experts checkpoints). They
+  count as one matrix per expert, so those models' arithmetic rises and their limits fall.
+- The reference reads a quantized Gemma 4 or DiffusionGemma mixture-of-experts checkpoint (NVIDIA's NVFP4 releases),
+  which stores each expert's matrices apart where the models' own releases stack them. It stopped at the first layer.
+
 ## [0.10.4] - 2026-12-22
 
 ### Overview

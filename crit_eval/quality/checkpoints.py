@@ -472,8 +472,8 @@ def scoring_refusal(model):
     return None
 
 
-def _text_config(model):
-    """transformers' own config object, which its modeling classes need, from the model's config.json (the
+def _model_config(model):
+    """transformers' own config object of the whole model, which its modeling classes need, from the model's config.json (the
     folder's own, or the one a GGUF derives); it must first pass Core's rules (crit_core.model.ModelSource.config),
     as it did when the suite was prepared."""
     import json
@@ -500,6 +500,22 @@ def _text_config(model):
         # The checkpoint's own code from its folder alone (own_modeling_code refused one that lives elsewhere).
         config = (AutoConfig.from_pretrained(folder, trust_remote_code=True, local_files_only=True) if own
                   else AutoConfig.from_pretrained(folder))
+    return config
+
+
+def canvas_length(config):
+    """The tokens a model computes together over several passes (a canvas) where its config states them
+    (canvas_length), else None: a model that decodes token after token."""
+    value = getattr(config, "canvas_length", None)
+    return value if type(value) is int and value > 0 else None
+
+
+def _text_config(model):
+    """The text section of the model's config (_model_config), set up as the reference runs it."""
+    return _text_section(_model_config(model))
+
+
+def _text_section(config):
     text = getattr(config, "text_config", None) or config
     text._attn_implementation = "eager"
     # The modeling code's own per-expert loop (FP32 matmuls), not a grouped GEMM kernel.
