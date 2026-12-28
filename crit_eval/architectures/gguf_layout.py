@@ -66,6 +66,11 @@ class Layout:
         (true of every table the converters of LAYOUTS only rename)."""
         return True
 
+    def rows_of(self, name):
+        """(GGUF tensor, first row, rows) of HF embedding table `name` where it is a range of a larger GGUF table's
+        rows, else None."""
+        return None
+
 
 class LlamaLayout(Layout):
     """LlamaModel.permute(q, n_head, n_head) and permute(k, n_head, n_kv_head): pairs of rotary rows are interleaved
@@ -172,6 +177,11 @@ def _glm5next(gguf, config):
     return Glm5NextLayout(gguf, config)
 
 
+def _hy4flash(gguf, config):
+    from .gguf_hy4flash import Hy4FlashLayout
+    return Hy4FlashLayout(gguf, config)
+
+
 # GGUF general.architecture -> the inverse of the converter class that writes it.
 LAYOUTS = {
     "llama": LlamaLayout,
@@ -184,7 +194,10 @@ LAYOUTS = {
     "qwen4exp": _qwen4exp,
     "gemma4": _gemma4,
     "glm5-next": _glm5next,
+    "hy_v4_flash": _hy4flash,
 }
+# Architectures whose rules name every tensor themselves: gguf-py decodes their blocks and need not know them.
+OWN_NAMES = ("hy_v4_flash",)
 
 
 class GgufCheckpoint:
@@ -206,10 +219,11 @@ class GgufCheckpoint:
             raise GgufLayoutError(f"GGUF architecture {architecture!r} has no layout rules in crit_eval.architectures.gguf_layout "
                                   f"(supported: {', '.join(sorted(LAYOUTS))})")
         enums = {name: arch for arch, name in gguf_py.MODEL_ARCH_NAMES.items()}
-        if architecture not in enums:
+        if architecture not in enums and architecture not in OWN_NAMES:
             raise GgufLayoutError(f"gguf {self.version} does not know architecture {architecture!r}")
         self.layout = rules(gguf, config)
-        self.names = gguf_py.get_tensor_name_map(enums[architecture], gguf.get(".block_count"))
+        self.names = (None if architecture in OWN_NAMES
+                      else gguf_py.get_tensor_name_map(enums[architecture], gguf.get(".block_count")))
         self.quants = gguf_py.quants
         self.types = gguf_py.GGMLQuantizationType
 
@@ -226,6 +240,8 @@ class GgufCheckpoint:
         """The GGUF tensor HF tensor `name` maps to one to one, or None."""
         if name == "lm_head.weight":
             return "output.weight" if "output.weight" in self.gguf.tensors else None
+        if self.names is None:
+            return None
         mapped = self.names.get_name(self.layout.alias(name), try_suffixes=(".weight", ".bias"))
         if mapped is None:
             return None
@@ -263,6 +279,15 @@ class GgufCheckpoint:
         """rows(index) -> FP32 rows `index` (a 1-D int64 CPU tensor) of HF embedding table `key`, read and decoded
         alone from the one GGUF tensor that holds the table as it is; None when none does (a composed or
         transformed table)."""
+        found = self.layout.rows_of(key)
+        if found is not None:
+            table, first, count = found
+
+            def ranged(index):
+                if len(index) and not 0 <= int(index.min()) <= int(index.max()) < count:
+                    raise IndexError(f"{key}: rows {int(index.min())}..{int(index.max())} of {count}")
+                return self.rows(table, index + first)
+            return ranged
         gguf_name = self._gguf_name(key)
         if gguf_name is None or len(self.gguf.tensors[gguf_name].shape) != 2 or not self.layout.gathers(key):
             return None

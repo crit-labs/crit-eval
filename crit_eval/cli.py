@@ -1,5 +1,6 @@
 """`crit-eval` command line (`crit eval` inside crit). Also runs as `python -m crit_eval` from a checkout."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import sys
 
 # runner.PARTS, kept here so parsing imports nothing else.
 PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency",
-         "images")
+         "images", "generality")
 # The quality modes and the default, defined once (crit_eval.quality.fixed imports nothing outside the standard library).
 from .quality.fixed import (DEFAULT_EXACTNESS, DEFAULT_QUALITY_MODE, EXACTNESS_SETTINGS, QUALITY_MODES,  # noqa: E402
                             SPECULATIVE_MATCH)
@@ -40,19 +41,11 @@ def json_option(text, option):
             raise SystemExit(f"{option} file {path} is not JSON: {error}")
 
 
-def core_adapter():
-    """Core's eval-v1 adapter file (crit_core/eval_adapter.py), the one adapter of every crit engine package."""
-    import crit_core.eval_adapter
-    return crit_core.eval_adapter.__file__
-
-
 def package_engine(package, text, option):
-    """--package: Core's adapter and its configuration, the option's overrides with the package named (the adapter
-    reads the package's own configuration.json under them)."""
-    folder = Path(package).expanduser().resolve()
-    if not (folder / "plugins").is_dir() or not (folder / "configuration.json").is_file():
-        raise SystemExit(f"{folder} is no crit engine package: it holds plugins/ and configuration.json")
-    return core_adapter(), json.dumps({**json_option(text, option), "package": str(folder)})
+    """--package: the package's adapter and configuration (adapters.package_adapter) under the option's overrides."""
+    from .run.adapters import package_adapter
+    adapter, config = package_adapter(package)
+    return adapter, json.dumps({**json_option(text, option), **config})
 
 
 def run_folder(path):
@@ -106,7 +99,8 @@ def main(argv=None):
                           "retrieval up to the required context and the speed cases again at a lower context; "
                           "history: the same requests on the fresh engine and after every other part; "
                           "concurrency: closed-loop clients on a served engine that runs several requests at once; "
-                          "images: prompts with an image on an engine that takes images, after everything else")
+                          "images: prompts with an image on an engine that takes images, after everything else; "
+                          "generality: the held-out prompts on this package and --baseline-package by turns")
     run.add_argument("--repetitions", type=int, help="Override the protocol's measured repetitions")
     run.add_argument("--warmups", type=int, help="Override the protocol's warmup runs")
     run.add_argument("--label", help="Name shown in comparisons")
@@ -114,6 +108,10 @@ def main(argv=None):
     run.add_argument("--bandwidth", type=float, metavar="GBS",
                      help="Achievable device memory bandwidth in GB/s; overrides the --device value")
     run.add_argument("--baseline", metavar="RESULT", help="Earlier result of the same data to show KPI changes against")
+    run.add_argument("--baseline-package", metavar="DIR",
+                     help="The baseline engine's crit package, which the generality gate measures again beside this one "
+                          "(with --package, on a --certify or --stage full run, or --only generality); without it the "
+                          "gate is unmeasured")
     run.add_argument("--quality-budget", metavar="JSON",
                      help='Drift limits over the protocol defaults, e.g. \'{"ppl_ratio_max": 1.02}\'; '
                           'keys ppl_ratio_max, kld_mean_max, kld_p99_max')
@@ -435,9 +433,9 @@ def _command(args):
         print(f"quality: score them once on the checkpoint: crit eval reference --model {args.model} --data {args.data}")
         return 0
     if args.command == "reference":
-        from .quality.reference import score_data
+        from .quality.reference import score_here
         from .quality.fixed import STORE
-        how = score_data(args.model, args.data, log=lambda line: print(line, flush=True), allowance=args.allowance,
+        how = score_here(args.model, args.data, log=lambda line: print(line, flush=True), allowance=args.allowance,
                          baseline=args.baseline, canaries=args.canaries)
         print(f"reference scores of {how['positions']:,} positions {how['method']} in {Path(args.data) / STORE}"
               + (f" ({how['seconds']:.0f} s, {how['bytes'] / 2**20:.1f} MiB)" if how["method"] == "scored" else "")
@@ -526,14 +524,15 @@ def _command(args):
     if args.command == "precheck":
         from .quality.prepare import read_template
         from .run.precheck import run_precheck
-        items = run_precheck(args.adapter, args.model, Path(args.data), args.context, args.quality_mode,
-                             config=adapter_config(args.adapter, args.config, "--config") if args.adapter else {},
-                             url=args.url, served_model=args.served_model,
-                             chat_template=read_template(args.chat_template), lower=not args.no_lower,
-                             vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
-                             quality_budget=(json_option(args.quality_budget, "--quality-budget")
-                                             if args.quality_budget else None), drift=not args.no_drift,
-                             exactness=args.exactness)
+        with plain_failures("precheck", args.url):
+            items = run_precheck(args.adapter, args.model, Path(args.data), args.context, args.quality_mode,
+                                 config=adapter_config(args.adapter, args.config, "--config") if args.adapter else {},
+                                 url=args.url, served_model=args.served_model,
+                                 chat_template=read_template(args.chat_template), lower=not args.no_lower,
+                                 vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
+                                 quality_budget=(json_option(args.quality_budget, "--quality-budget")
+                                                 if args.quality_budget else None), drift=not args.no_drift,
+                                 exactness=args.exactness)
         if args.out:
             Path(args.out).write_text(json.dumps({"items": items}, indent=1), encoding="utf-8")
         failed = [item["name"] for item in items if item["state"] == "failed"]
@@ -565,19 +564,21 @@ def _command(args):
     from .reports.status import render
     device = load(args.device) if args.device else None
     baseline = load(args.baseline) if args.baseline else None
-    result = do_run(args.adapter, args.model, data, args.out, adapter_config(args.adapter, args.config, "--config"), parts,
-                    args.warmups, args.repetitions, args.label, bandwidth_gbs=args.bandwidth, device=device,
-                    baseline=baseline, quality_budget=(json_option(args.quality_budget, "--quality-budget")
-                                                     if args.quality_budget else None),
-                    exactness=args.exactness, speculative_match=args.speculative_match, context_tokens=args.context, requested_context=requested(args),
-                    vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
-                    context_reserve_bytes=round(reserve_gib(args) * (1 << 30)) if reserve_gib(args) is not None else None,
-                    abort_disturbed=not args.keep_disturbed, url=args.url, served_model=args.served_model,
-                    profile=args.profile, chat_template=template, attribute_drift=args.attribute_drift,
-                    adaptive_sampled=args.adaptive_sampled, quality_mode=args.quality_mode,
-                    stage=args.stage if args.stage in (None, "full") else int(args.stage), certify=args.certify,
-                    budget_seconds=args.budget_minutes * 60 if args.budget_minutes else None,
-                    journaled=not args.no_journal, resume=args.resume, jitter_seed=args.jitter_seed)
+    with plain_failures("run", args.url):
+        result = do_run(args.adapter, args.model, data, args.out, adapter_config(args.adapter, args.config, "--config"), parts,
+                        args.warmups, args.repetitions, args.label, bandwidth_gbs=args.bandwidth, device=device,
+                        baseline=baseline, package=args.package, baseline_package=args.baseline_package,
+                        quality_budget=(json_option(args.quality_budget, "--quality-budget")
+                                                         if args.quality_budget else None),
+                        exactness=args.exactness, speculative_match=args.speculative_match, context_tokens=args.context, requested_context=requested(args),
+                        vram_headroom_bytes=round(headroom_gib(args) * (1 << 30)),
+                        context_reserve_bytes=round(reserve_gib(args) * (1 << 30)) if reserve_gib(args) is not None else None,
+                        abort_disturbed=not args.keep_disturbed, url=args.url, served_model=args.served_model,
+                        profile=args.profile, chat_template=template, attribute_drift=args.attribute_drift,
+                        adaptive_sampled=args.adaptive_sampled, quality_mode=args.quality_mode,
+                        stage=args.stage if args.stage in (None, "full") else int(args.stage), certify=args.certify,
+                        budget_seconds=args.budget_minutes * 60 if args.budget_minutes else None,
+                        journaled=not args.no_journal, resume=args.resume, jitter_seed=args.jitter_seed)
     print(f"wrote {args.out}")
     if result.get("aborted"):
         print(f"aborted: {result['aborted']['detail']}")
@@ -587,6 +588,22 @@ def _command(args):
         return 3
     print(render(result["status"]))
     return 0
+
+
+@contextmanager
+def plain_failures(command, url):
+    """A server's failure (--url) ends the command with its message alone: what is wrong lies with the server, which a
+    traceback through crit-eval does not show."""
+    from urllib.error import HTTPError
+    from .run.chat import ServerFault
+    try:
+        yield
+    except ServerFault as error:
+        raise SystemExit(f"crit eval {command}: {error}") from None
+    except HTTPError as error:
+        if not url:
+            raise
+        raise SystemExit(f"crit eval {command}: {url} answered {error.code} to a request: {error.msg}") from None
 
 
 def headroom_gib(args):

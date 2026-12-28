@@ -10,8 +10,14 @@ MESSAGES = [{"role": "user", "content": "read it"},
 
 
 class Recorder:
+    def __init__(self, off=None):
+        self.off = off or {}
+
+    def thinking_off(self, tools=None):
+        return self.off
+
     def encode_chat(self, messages, **options):
-        self.messages = messages
+        self.messages, self.options = messages, options
         return [1]
 
 
@@ -27,6 +33,13 @@ class PairedTests(unittest.TestCase):
         model = Recorder()
         prompt_ids(model, MESSAGES)
         self.assertEqual(model.messages[2]["tool_call_id"], "call_0")
+
+    def test_prompts_turn_thinking_off_the_way_the_template_spells_it(self):
+        for off in ({}, {"enable_thinking": False}, {"reasoning_effort": "no_think"}):
+            model = Recorder(off)
+            prompt_ids(model, MESSAGES)
+            self.assertEqual({k: v for k, v in model.options.items() if k not in ("tools", "add_generation_prompt")},
+                             {"enable_thinking": False, **off})
 
 
 if __name__ == "__main__":

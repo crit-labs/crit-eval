@@ -8,7 +8,7 @@ result.
 | To find | Read |
 | --- | --- |
 | What every request asks | [One request per case](#one-request-per-case) |
-| The speed scores | [Speed](#speed) ([scores](#the-scores), [steady state](#steady-state), [stalls](#stalls), [tool calls](#tool-calls), [energy](#energy), [start](#start), [host quiet](#host-quiet)), [Sampled speed](#sampled-speed), [Pinned continuation](#pinned-continuation) |
+| The speed scores | [Speed](#speed) ([scores](#the-scores), [steady state](#steady-state), [stalls](#stalls), [tool calls](#tool-calls), [energy](#energy), [start](#start), [the clock](#the-clock), [host quiet](#host-quiet)), [Sampled speed](#sampled-speed), [Pinned continuation](#pinned-continuation) |
 | The physical limits and the gaps to them | [Limits](#limits) ([device](#device-ceilings), [prefill](#prefill-ceiling), [first token](#time-to-first-token-floor), [decode](#decode-headroom), [gaps](#gaps), [noise](#noise), [several GPUs](#several-gpus), [memory tiers](#memory-tiers)) |
 | How quality is judged | [Quality](#quality) ([modes](#quality-modes), [how a set is judged](#how-a-set-is-judged), [honesty](#honesty), [the reference](#the-reference), [reference packages](#reference-packages)) |
 | What must be exact | [Exactness setting](#exactness-setting), [Speculative match](#speculative-match), [Sampling check](#sampling-check), [Request history](#request-history), [Follow-up turns](#follow-up-turns-and-the-prompt-cache), [Forks](#forks-in-the-relaxed-setting) |
@@ -31,7 +31,7 @@ records them (`overrides`):
 | Part | What it changes |
 | --- | --- |
 | Sampled suite | Samples at a seed |
-| Held-out prompts | Sampled at a seed, cut to their drawn length |
+| Held-out prompts, the paired rounds too | Sampled at a seed, cut to their drawn length |
 | Curve points | Cut to their drawn length; the first asks for log-probabilities |
 | Retrieval | Adds the reasoning budget |
 | Follow-up turns | May be served from a prompt cache |
@@ -139,8 +139,9 @@ so these are chunk gaps, not token gaps. A reply in fewer than three chunks leav
 
 Reported, not judged: a fast agent turn is worth nothing if its calls do not parse. On `tool-call` and `agent-long` Eval
 reads the calls in the case's first measured output, up to the model's first end token, in the format the case's own
-prompt shows: `<tool_call>` holding `{"name", "arguments"}` JSON (Qwen3, Hermes) or a `<function=NAME>` block with one
-`<parameter=KEY>` block per argument (Qwen3.5 on, Qwen3-Coder), plus the calls a server parsed itself (streamed
+prompt shows: `<tool_call>` holding `{"name", "arguments"}` JSON (Qwen3, Hermes), a `<function=NAME>` block with one
+`<parameter=KEY>` block per argument (Qwen3.5 on, Qwen3-Coder), or the name and an `<arg_key>` and `<arg_value>` pair per
+argument (GLM, Hy4.1-flash), plus the calls a server parsed itself (streamed
 `tool_calls` deltas). A template in another format leaves it unmeasured. Each case records `tool_calls` (`format`,
 `valid`, `invalid`, `truncated`, `calls`):
 
@@ -176,6 +177,15 @@ Where the engine's telemetry accounts for it (crit Core's `load.start`), it also
 `plugins` (each plugin's import and factory), `built` (new entries in the kernel and plugin caches) and `cold`, true
 when it built anything a later start reopens. `status` marks a warm start past 30 s, the budget crit serve and `crit run
 serve --check` hold one to, and `compare` marks a start 3 s and 20% slower than the first result's.
+
+### The clock
+
+Eval times with the unsteered clock (`CLOCK_MONOTONIC_RAW`) where the system has one, because time synchronization can
+make the usual one run fast or slow: under WSL2 by 3 to 6 % for hours. The result's `timing.clock` compares them over
+the run: `system_rate` is how fast the system's clock ran against Eval's, and `run_rate` how fast Eval's ran against the
+host's clock, where a virtual machine shows it (Hyper-V, WSL2 and KVM, read as root). `problem` says what is off by more
+than 0.1 %, and `crit eval status` starts with it. Nothing is adjusted and no clock is set. With `system_rate` off, Eval's
+figures are right and an engine's own are not. With `run_rate` off, Eval's are wrong too: measure again.
 
 ### Host quiet
 
@@ -863,14 +873,15 @@ of different profiles. **hub** is for crit-hub submissions; every other part and
   Qwen3.8-27B engine the 64K and 128K points came within 1% and 6% of measured).
 - Retrieval is judged at 4,096 (a request of its own), 32,768 and the requirement (the curve's own replies).
 - The engine loads once, so the lower-context gate is unmeasured.
-- The held-out prompts are not decoded: their gate needs a baseline, which a submission has none of.
+- The held-out prompts are not decoded and the generality gate is unmeasured: it needs a baseline, which a submission
+  has none of.
 - The sampled suite runs two seeds, 1 and 2 (`decode_se` reports their spread).
 
 ## Run timing
 
 `timing.parts` records the wall seconds of every part in the order it ran (`lower_context`, `load`, `history`,
 `followup`, `speed`, `sampled_speed`, `sampling_check`, `heldout`, `quality`, `context`, `retrieval`,
-`speculative_match`, `followup_again`, `history_again`, `forks`, `concurrency`), and `timing.total_seconds` the whole
+`speculative_match`, `followup_again`, `history_again`, `forks`, `concurrency`, `generality`), and `timing.total_seconds` the whole
 run. A part that did not run has no entry. A staged run runs `heldout` right after its stage 1 `speed`, then each later
 stage's parts.
 
@@ -890,12 +901,39 @@ sampled reply of 64 tokens once, repetition r at seed r + 1. Over 23 Qwen3.8-27B
 within 1.4% of the 256-token one. Eval reports per-prompt decode tok/s, tokens per round and the **held-out decode
 score**, their geometric mean of tok/s (`--only heldout` runs just this).
 
-The **generality gate** compares with a baseline (`--baseline`, normally the run's first candidate): the held-out score
-may not fall more than 5%, and no prompt may decode slower by more than 10% or, where that is wider, two standard errors
-of the change. The error comes from the drafts each result's rounds accepted on the prompt: 64 tokens are about 25
-rounds, so one prompt moves by 10-20% between runs of the same engine. For the most sensitive check also compare with
-the parent (`crit eval status RESULT --baseline PARENT_RESULT`). Without a baseline, or with data that has no held-out
-set, the gate is unmeasured.
+The **generality gate** measures the engine beside its baseline
+([run/generality.py](../crit_eval/run/generality.py), protocol `heldout.generality`). It catches an engine fitted to the
+speed suite, which decodes other text slower than the engine it replaces.
+
+- **The rounds.** Both packages load by turns, A B, B A, A B, twelve rounds in all. Each round draws two lengths of its
+  own per prompt, spread evenly over 80-100% across the rounds, and both engines decode one 64-token reply at each, at
+  the same seed.
+- **The verdict.** The held-out prompts together may not decode more than 5% slower, no single prompt more than 10%,
+  where a t test over the rounds says the slowdown is real. The chance of a false alarm is 5% for the whole gate, half
+  of it for the overall figure and half shared by the prompts. The rounds are the unit because a machine can run slower
+  for minutes at a time: on the recording below a round of one engine took 18 ms or 21, whole loads long.
+- **When.** On a certified run or `--stage full`, after everything else, with `--baseline-package DIR`
+  (`crit run eval --baseline CANDIDATE` finds the package itself); `--only generality` runs just this. It takes about 9
+  minutes on a Qwen3.8-27B engine: 24 loads and 480 replies.
+- **Unmeasured is not passed.** Without both packages (no baseline, an engine behind a server, a baseline that no longer
+  opens on this crit) the gate says it is unmeasured and why.
+
+How often it is right, simulated from 17 recorded pairs of runs of one Qwen3.8-27B engine (eight replies a prompt each),
+whole lengths and stretches of the machine's speed resampled, beside the rule through crit-eval 0.10.5, which compared
+one reply a prompt with the baseline's stored one:
+
+| The candidate is | Fails, 0.10.5 | Fails now |
+| --- | ---: | ---: |
+| the same engine | 47% | 3% |
+| 10% slower on one prompt | 10% | 20% |
+| 20% slower on one prompt | 22% | 85% |
+| 30% slower on one prompt | 41% | 99% |
+| 5% slower on every prompt | 50% | 39% |
+| 10% slower on every prompt | 77% | 95% |
+
+A figure on one prompt is the mean over which prompt it is; the noisiest one 20% slower is caught half the time. 10% and
+5% are the tolerances, where no rule does better than about half. One model, one drafter and one machine gave these
+rates: an engine whose speed varies more is caught less often.
 
 ## Prompt-length jitter
 

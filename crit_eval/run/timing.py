@@ -5,7 +5,7 @@ import json
 
 from ..limits import headroom
 from ..reports import metrics
-from .chat import ChatEngine
+from .chat import ChatEngine, ServerFault
 from .journal import clock   # the round's clock: a resumed round's journaled requests keep their times
 
 
@@ -23,7 +23,10 @@ def _timed(call, prompt, output_tokens, expected=None, keep=()):
     if served is None and streamed != tokens:
         raise RuntimeError("tokens passed to on_tokens differ from the returned tokens")
     count = len(tokens) if served is None else int(served["output_tokens"])
-    if count > output_tokens or count < output_tokens and served is None:
+    if served is not None and count > output_tokens:
+        raise ServerFault(f"the server returned {count} tokens where {output_tokens} were asked: it must keep to "
+                          "max_tokens")
+    if served is None and count != output_tokens:
         raise RuntimeError(f"engine returned {count} tokens, expected {output_tokens} (stop tokens must be disabled)")
     if expected is not None and tokens != list(expected):
         diverge = next(i for i, (a, b) in enumerate(zip(tokens, expected)) if a != b)

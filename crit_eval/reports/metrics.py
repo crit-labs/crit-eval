@@ -21,6 +21,11 @@ def geometric_mean(values):
     return math.exp(sum(math.log(v) for v in values) / len(values)) if values else None
 
 
+def change(log_ratio):
+    """The relative change a log ratio stands for: log(0.9) is -10%."""
+    return math.expm1(log_ratio)
+
+
 def score_error(case_values):
     """Relative standard error of a geometric mean of per-case centres, from each case's measured repetitions: the
     spread of their logarithms over the square root of their count, combined over the cases. None when a case has

@@ -22,15 +22,16 @@ import datetime
 import hashlib
 import json
 import os
-import time
 from pathlib import Path
+
+from .clock import now
 
 JOURNAL = "crit-eval-journal-v1"
 SUFFIX = ".journal.jsonl"
 # Request methods of an engine (docs/ADAPTER.md) the journal records; every other attribute is the engine's own. A
 # served engine's capacity, cohort and arrivals (the concurrency part, crit_eval.run.concurrency) are each one line.
 METHODS = ("generate", "generate_plain", "generate_sampled", "replay", "score", "reply", "capacity", "cohort",
-           "arrivals", "generate_images", "loads", "device_free_bytes", "telemetry")
+           "arrivals", "generate_images", "probe_prompt_reuse", "loads", "device_free_bytes", "telemetry")
 # Engine attributes Eval reads besides its requests, kept with the engine's open line so a replayed engine answers
 # them without loading: the sampling fields it applies (sampled requests ask them before every sampled part).
 ATTRIBUTES = ("sampling_fields",)
@@ -44,7 +45,7 @@ def clock():
     """The round's clock, in wall seconds: while a resumed round is answered from its journal, the readings the earlier
     round took, in order; then wall time going on from the last of them. A journaling round keeps every reading with
     the line it precedes."""
-    return _active.now() if _active is not None else time.perf_counter()
+    return _active.now() if _active is not None else now()
 
 
 def active():
@@ -90,7 +91,8 @@ def read(path):
 
 def replayable(lines):
     """The open, mark and call lines a round resuming this journal answers from, in order: up to the start of the
-    part a disturbed round stopped in, and before the first request whose result the journal could not keep."""
+    part a disturbed round stopped in, before the request whose error ended a failed round (it is served again), and
+    before the first request whose result the journal could not keep."""
     rows = [line for line in lines if line["event"] in ("open", "mark", "call")]
     end = next((line for line in reversed(lines) if line["event"] == "end"), None)
     cut = next((i for i, row in enumerate(rows) if row["event"] == "call" and not row.get("recorded", True)), len(rows))
@@ -98,6 +100,10 @@ def replayable(lines):
     if end is not None and end.get("outcome") == "disturbed":
         marks = [i for i, row in enumerate(rows) if row["event"] == "mark"]
         rows = rows[:marks[-1]] if marks else []
+    elif end is not None and end.get("outcome") == "failed" and rows:
+        error = rows[-1].get("error")
+        if error and str(end.get("detail") or "").endswith(error["message"][-1000:]):
+            rows = rows[:-1]
     return rows
 
 
@@ -112,8 +118,8 @@ class Journal:
 
     def __init__(self, path, identity, resume=None, log=print):
         self.path, self.identity, self.log = Path(path), dict(identity), log
-        self.offset = 0.0       # how far the live clock runs ahead of this process's wall clock (after a replay)
-        self.last = time.perf_counter()
+        self.offset = 0.0       # how far the live clock runs ahead of this process's clock (after a replay)
+        self.last = now()
         self.reads = []         # clock readings since the last line, written with the next open, mark or call
         self.queue = None       # the next line's readings still to give back
         self.given = []         # the readings given back from it so far
@@ -177,14 +183,14 @@ class Journal:
                 self.given.append(self.last)
                 return self.last
             self._diverge("a clock reading")
-        self.last = max(time.perf_counter() + self.offset, self.last)
+        self.last = max(now() + self.offset, self.last)
         self.reads.append(self.last)
         return self.last
 
     def _live(self):
         """Replay is over: the clock goes on from its last reading, and the readings given back for a line not
         answered belong to the next line this round writes."""
-        self.offset = self.last - time.perf_counter()
+        self.offset = self.last - now()
         self.reads, self.queue, self.given = self.given + self.reads, None, []
         self.pending = []
 
@@ -249,9 +255,9 @@ class Journal:
             wrapped.kind = _class(row.get("class"))
             wrapped.attributes = dict(row.get("attributes") or {})
             return wrapped, dict(row["info"])
-        started = time.perf_counter()
+        started = now()
         engine, info = opener(context)
-        seconds = time.perf_counter() - started
+        seconds = now() - started
         methods = [name for name in METHODS if callable(getattr(engine, name, None))]
         self.counts["live_opens"] += 1
         attributes = {name: _attribute(getattr(engine, name)) for name in ATTRIBUTES if hasattr(engine, name)}
@@ -290,11 +296,11 @@ class Journal:
             return row["result"]
         real = engine.load()
         deliveries = []
-        started = time.perf_counter()
+        started = now()
 
         def recorder(callback):
             def on_tokens(tokens):
-                deliveries.append([round(time.perf_counter() - started, 6), _plain(list(tokens))])
+                deliveries.append([round(now() - started, 6), _plain(list(tokens))])
                 return callback(tokens)
             return on_tokens
         live_args = [recorder(a) if callable(a) else a for a in args]
@@ -308,12 +314,12 @@ class Journal:
             result = getattr(real, method)(*live_args, **live_kwargs)
         except Exception as error:
             # A request that raised is part of the round: a round resuming this journal raises it at the same place.
-            line.update(seconds=round(time.perf_counter() - started, 6), result=None,
+            line.update(seconds=round(now() - started, 6), result=None,
                         error={"types": [kind.__name__ for kind in type(error).__mro__], "message": str(error)})
             self.counts["live_calls"] += 1
             self._record(line)
             raise
-        line["seconds"] = round(time.perf_counter() - started, 6)
+        line["seconds"] = round(now() - started, 6)
         if hasattr(deadline, "observe"):
             # What the engine's request deadline observed of this request, given back to it as it was on replay.
             line["observed"] = {name: _plain(getattr(deadline, name)[count:])
@@ -365,9 +371,9 @@ class JournaledEngine:
 
     def load(self):
         if self.real is None:
-            started = time.perf_counter()
+            started = now()
             engine, info = self.opener(self.context)
-            seconds = time.perf_counter() - started
+            seconds = now() - started
             changed = [k for k in SAME_INFO if _plain(info.get(k)) != _plain(self.info_value.get(k))]
             if changed:
                 engine.close()
@@ -481,11 +487,12 @@ def describe(path):
 
 
 def _error(recorded):
-    """The exception a journaled request raised, raised again on replay: its own class when it is a builtin one, else
-    the nearest builtin class it derives from (an HTTPError is an OSError), with its message."""
+    """The exception a journaled request raised, raised again on replay: its own class when it is a builtin one or a
+    server's fault (ServerFault, which the command line shows without a traceback), else the nearest builtin class it derives from (an HTTPError is an OSError), with its message."""
     import builtins
+    from .chat import ServerFault
     for name in recorded["types"]:
-        kind = getattr(builtins, name, None)
+        kind = ServerFault if name == "ServerFault" else getattr(builtins, name, None)
         if isinstance(kind, type) and issubclass(kind, Exception):
             return kind(recorded["message"])
     return RuntimeError(recorded["message"])

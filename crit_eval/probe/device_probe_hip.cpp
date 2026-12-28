@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <initializer_list>
 #include <atomic>
 #include <immintrin.h>
@@ -120,7 +121,19 @@ double transfer_gbs(int kind, size_t bytes, int batches, int copies, bool to_hos
     return total / batches;
 }
 
-using Clock = std::chrono::steady_clock;
+// Seconds on the clock no time synchronisation steers (crit_eval.run.clock): under WSL2 the steered one can run fast.
+struct Clock {
+    using duration = std::chrono::nanoseconds;
+    using time_point = std::chrono::time_point<Clock, duration>;
+    static time_point now() {
+#ifdef CLOCK_MONOTONIC_RAW
+        timespec t;
+        if (clock_gettime(CLOCK_MONOTONIC_RAW, &t) == 0)
+            return time_point(std::chrono::seconds(t.tv_sec) + duration(t.tv_nsec));
+#endif
+        return time_point(std::chrono::duration_cast<duration>(std::chrono::steady_clock::now().time_since_epoch()));
+    }
+};
 
 // Runs work(thread index) on `threads` threads started together; seconds from the start to the last one done.
 template <class Work>

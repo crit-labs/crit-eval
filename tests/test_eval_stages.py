@@ -181,16 +181,26 @@ class StagedRunTests(unittest.TestCase):
         self.assertEqual(gate(result, "capacity")["state"], "pass")
         self.assertEqual(result["context"]["lower"]["context"], 16384)   # without --certify, as before stages
 
-    def test_the_first_certified_eval_judges_generality_against_the_first_staged_one(self):
-        # protocol stages 1: a candidate's first staged Eval measured the held-out prompts, so the certification's
-        # generality gate has a baseline that did.
-        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            staged = run(first, stage=1)
-            certified = run(second, certify=True, baseline=staged)
-        self.assertEqual((staged["stages"]["reached"], staged["heldout"]["status"]), (1, "measured"))
-        generality = gate(certified, "generality")
-        self.assertNotEqual(generality["state"], "unmeasured", generality["detail"])
-        self.assertIn("held-out decode", generality["detail"])
+    def test_a_certified_eval_judges_generality_beside_the_baselines_package(self):
+        # An earlier result alone is no baseline for the gate: both engines are measured again, by turns.
+        from unittest.mock import patch
+        from crit_eval.run import generality
+        from crit_eval.run.adapters import load_adapter
+        engine = (load_adapter(MOCK), {"facts_from": FACTS, "max_context": REQUIRED})
+        packages = {"package": "candidate", "baseline_package": "baseline"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(generality, "opened_by", lambda package: engine), \
+                patch("crit_eval.run.runner.opened_by", lambda package: engine):
+            staged = run(directory, stage=1, **packages)
+            alone = run(directory, certify=True, baseline=staged)
+            certified = run(directory, certify=True, baseline=staged, **packages)
+        self.assertIn("--certify", gate(staged, "generality")["detail"])
+        self.assertEqual(gate(staged, "generality")["state"], "unmeasured")
+        self.assertEqual(gate(alone, "generality")["state"], "unmeasured")
+        self.assertIn("without its engine's package", gate(alone, "generality")["detail"])
+        self.assertEqual(gate(certified, "generality")["state"], "pass", gate(certified, "generality")["detail"])
+        self.assertEqual(len(certified["generality"]["rounds"]), 12)
+        self.assertEqual(list(certified["timing"]["parts"])[-1], "generality")
+        self.assertNotIn("generality", staged["timing"]["parts"])
 
     def test_an_engines_own_expert_cache_counters_are_read_over_each_speed_suite(self):
         # An engine whose requests report no expert reads but whose telemetry() counts its expert cache: the counters

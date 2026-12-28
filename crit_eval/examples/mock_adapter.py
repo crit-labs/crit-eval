@@ -71,8 +71,9 @@ class MockEngine:
         # Test knob: an engine that gets slower when it is opened at a smaller context.
         pause = 0.0005 + (0.005 if self.capacity < int(self.config.get("slow_below_context", 0)) else 0.0)
         if self.config.get("disturbed"):
-            # Test knob: a device something else is using: decoding takes 0.1 s, every other request twice that.
-            pause += 0.1 * (1 + self.calls % 2) / -(-len(tokens) // step)
+            # Test knob: a device something else is using: decoding takes 0.2 s, every other request three
+            # times that (well above the 100 ms under which a request is too short to judge).
+            pause += 0.2 * (1 + 2 * (self.calls % 2)) / -(-len(tokens) // step)
         for i in range(0, len(tokens), step):
             time.sleep(pause)
             on_tokens(tokens[i:i + step])

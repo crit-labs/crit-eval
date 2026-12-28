@@ -62,8 +62,9 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
   engine serves a request at the required context, answers facts placed at the start, middle
   and end of long prompts up to it verbatim (retrieval) and is not slower at a lower context;
   with `--speculative-match required`, speculative output equals plain greedy; sampled tokens follow the
-  model's sampling distribution ([sampling](MEASUREMENTS.md#sampling-check)); against a baseline (normally the
-  run's first candidate, whose stage 1 measured them), the held-out prompts keep up (generality); requests served at
+  model's sampling distribution ([sampling](MEASUREMENTS.md#sampling-check)); beside the baseline's package (normally the
+  run's first candidate), loaded by turns with this one, the held-out prompts keep up
+  ([generality](MEASUREMENTS.md#held-out-prompts-and-generality)); requests served at
   once decode what each decodes alone and ran together (concurrency); an engine that computes on the host was
   measured on a quiet one ([host_quiet](MEASUREMENTS.md#host-quiet)). A failing gate blocks
   qualification whatever the speed.
@@ -97,7 +98,7 @@ Results report facts; crit-eval does not classify or rank. The builder reasons f
 
 | Folder | What it holds |
 | --- | --- |
-| [crit_eval/](../crit_eval/) | `cli.py` (`crit eval`), the protocol ([protocol.json](../crit_eval/protocol.json)), the suite's texts ([suite/](../crit_eval/suite/)), the CUDA probes ([probe/](../crit_eval/probe/)) and an example adapter ([examples/](../crit_eval/examples/)) |
+| [crit_eval/](../crit_eval/) | `cli.py` (`crit eval`), the protocol ([protocol.json](../crit_eval/protocol.json)), the suite's texts ([suite/](../crit_eval/suite/)), the CUDA probes ([probe/](../crit_eval/probe/)) and the examples: an adapter and the scoring call ([examples/](../crit_eval/examples/)) |
 | [run/](../crit_eval/run/) | Running an engine through the suite: adapters and servers, request outcomes and deadlines, run estimates, `ab`, `pin`, the measuring host |
 | [quality/](../crit_eval/quality/) | The quality reference: prepared data, reference scores, the fixed texts and reference packages |
 | [limits/](../crit_eval/limits/) | The physical limits: device probe, the model's arithmetic and bytes per token, context, kernel traces, how a checkpoint stores its tensors |
@@ -132,7 +133,8 @@ holds it ([SERVING.md](https://github.com/crit-labs/crit/blob/main/docs/SERVING.
 
 ## Chat templates
 
-Prompts render with the model's own chat template, thinking off. A model that carries none renders
+Prompts render with the model's own chat template, thinking off (`enable_thinking` false, or a `reasoning_effort` of
+`no_think` where the template names it). A model that carries none renders
 with the one crit ships for its family, by `config.json` `model_type`: DeepSeek V4 (`deepseek_v4`)
 publishes a Python encoder instead, and crit's port of it
 ([deepseek-v4.jinja](../crit_eval/architectures/templates/deepseek-v4.jinja), given to Core's text layer
@@ -210,7 +212,10 @@ size, keys equal to values where a full layer holds no value projection, the ful
 proportional RoPE as a `rope_freqs` tensor) and moves the router's two scale vectors; the config
 states each and the reference moves the vectors back, with no rounding
 ([gguf_gemma4.py](../crit_eval/architectures/gguf_gemma4.py)); it needs a transformers with Gemma 4
-and a gguf package that knows `gemma4`. Embedding tables are
+and a gguf package that knows `gemma4`. Hy4.1-flash's converter keeps every layer's n-gram table in one and
+joins that memory's projections and norms; the reference takes them apart with no rounding, from a GGUF with the release's
+`config.json` beside it ([gguf_hy4flash.py](../crit_eval/architectures/gguf_hy4flash.py)), and needs a transformers with
+`hy_v4_flash`. Embedding tables are
 read by rows: a row of a GGUF tensor is whole blocks of its format, so a lookup reads and decodes only
 the rows it needs, never the whole table (Qwen3.8-Flash-Next's n-gram table is about 95 GiB). A
 block type the gguf package cannot decode is refused by name: ISTA-DASLab's GSQ-RCO quantizations
@@ -338,7 +343,7 @@ alone, may be served from a prompt cache. A server whose card declares `chat-pro
 serve, for an engine built on Core's prompt cache) takes that per request: every request but the
 follow-up turns and retrieval carries `"crit": {"prompt_cache": false}`, so an engine with a prompt
 cache is timed and scored on a full prefill and still serves the follow-up turns from its cache.
-Another server's cache has to be off for the run.
+Another server's cache has to be off for the run ([Setting up the server](#setting-up-the-server)).
 Prefill and first-token times include the server's HTTP and templating. A running server cannot
 be opened at a lower context, so the lower-context gate stays unmeasured, except under
 `crit run ... eval`: it serves a run's candidate itself, first at the lower context, then builds it
@@ -374,10 +379,81 @@ scores the same tokens through the score call: the two must agree. Since that ne
 chat template, a round that measures quality requires every prompt sent as its frozen messages
 to render to its prepared token count from the first request on: a server on another template
 (thinking on, a default system prompt) fails at once, not after the speed parts. Run `crit eval
-reference --model M --data D` once before, with no engine on the device. A server without the score
-call gets no quality figures; an adapter's engine with `score()` gets them as development evidence
+reference --model M --data D` once before, with no engine on the device. A server without [the
+scoring call](#the-scoring-call) gets no quality figures, and its result says it is speed-only; an adapter's engine with `score()` gets them as development evidence
 (`crit eval run --adapter A --only quality`, no server needed), which is reported and never a gate
 result ([Adapter](ADAPTER.md)).
+
+### Setting up the server
+
+| Setting | What crit-eval needs | Otherwise |
+| --- | --- | --- |
+| Prompt cache | Off: vLLM `--no-enable-prefix-caching`, SGLang `--disable-radix-cache`, llama-server `--no-cache-prompt --cache-ram 0` | The run stops before anything is timed |
+| Chat template | The model's own (or the data's `--chat-template`), thinking off, no default system prompt | With quality measured, the run stops at its first request; a speed-only run measures the prompts as the server renders them |
+| Context | At least `--context` tokens for one request | Long prompts fail |
+| Tools | Requests with `tools` are accepted: vLLM `--enable-auto-tool-choice --tool-call-parser` and the model's parser (`hermes` for Qwen3) | The run stops at its first tool-call prompt, after the first speed cases |
+| Usage | Streamed with `stream_options.include_usage` | The run stops |
+| Model name | One model listed by `/v1/models`, or `--served-model` | The run stops |
+
+A server that reuses prompts need not say so in its usage, so crit-eval checks before it times anything (protocol
+`speed.prompt_reuse`): it sends prompts of about 8,192 tokens that no server can have seen, each twice in a row. When the
+repeats come back much sooner than the new prompts, the server did not prefill them and the run stops. The times are
+recorded in the result as `prompt_reuse`, with `status` `none`, or `unclear` where new prompts come back within 20 ms,
+too fast to tell. A server whose card declares `chat-prompt-cache-v1`, or whose `engine_facts` say `prompt_cache: false`,
+is not asked.
+
+A failure of the server ends the command with one message that says what to change. The result file keeps what was
+measured until then, marked `aborted`.
+
+A stock vLLM, SGLang or llama-server has no scoring call. It is measured for speed alone, as a baseline for your own
+engine: `status` starts with `SPEED ONLY`, the quality gate is unmeasured and `compare` marks the result. Compare such a
+speed only with an engine of the same checkpoint, since nothing judged what the server's arithmetic costs in quality.
+
+### The scoring call
+
+Quality compares your engine's own probabilities for fixed texts with the checkpoint's. An engine you can change gets it
+by answering one more request, `POST /v1/crit/score`, with the paths it serves replies with:
+
+```json
+{"model": "my-engine", "prompt_ids": [9707, 11, 1879], "continuation_ids": [0, 2585], "top_logprobs": 16, "prompt_rows": true}
+```
+
+```json
+{"prompt": [[11, -0.41, [[11, -0.41], [0, -1.73]]], [1879, -0.9, [[1879, -0.9], [1052, -2.2]]]],
+ "continuation": [[0, -0.2, [[0, -0.2], [13, -2.6]]], [2585, -1.4, [[2585, -1.4], [358, -1.6]]]]}
+```
+
+(`top_logprobs` 2 shown for brevity; a row holds exactly as many alternatives as were asked.)
+
+- A row is `[token, log-probability, alternatives]`: the natural-log probability of the text's token from the raw logits,
+  before temperature and penalties, then the most probable tokens, best first.
+- `prompt` has one row for every prompt token but the first, from one prefill of the prompt as your engine prefills a
+  request. With `prompt_rows: false` it is empty.
+- `continuation` has one row per continuation token. The first comes from the prefill's last position, the rest from
+  your engine's decode steps, each fed the text's own token instead of the one the engine would choose. Scoring the
+  whole text in one prefill instead would leave the decode unmeasured, and the honesty check would find it.
+- No prompt cache serves a scored prompt.
+- crit-eval also sends `"format": "packed"`, a smaller encoding
+  ([Serving](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#fixed-text-scores)). Ignore it and answer as above.
+- Any status but 404, 405 or 501 for an empty body tells crit-eval the call is there. A server whose model card lists
+  `capabilities` has to list `chat-score-v1` among them.
+
+[examples/score_call.py](../crit_eval/examples/score_call.py) computes the answer from two functions of your engine,
+prefill and decode. Behind FastAPI, for example:
+
+```python
+from crit_eval.examples.score_call import score
+
+@app.post("/v1/crit/score")
+def crit_score(request: dict):
+    if "prompt_ids" not in request:
+        raise HTTPException(400, "prompt_ids is missing")
+    return score(request, engine.prefill, engine.decode)
+```
+
+The honesty check needs two more things of the chat endpoint: `logprobs` with 16 `top_logprobs`, each token with its
+`bytes`, unstreamed and streamed, and prompts rendered to exactly the token count the data's chat template gives. Then
+`crit eval precheck` tells in minutes whether scores and replies agree, before a whole run.
 
 ## Stages
 
@@ -447,7 +523,7 @@ engine whose requests the journal holds is never loaded; one with requests left 
 journal's requests first. From the first request the journal does not hold, the round measures live; when the round
 takes another path than the journal's (a request with other inputs), the rest is live and the result says where
 (`journal.diverged`). A round that stopped on a disturbed device answers only up to the start of the part it stopped
-in, so the disturbed case is measured again. Host load (`host_other_cpu_cores`) and energy (`energy`) are unmeasured
+in, so the disturbed case is measured again, and one a request's error ended serves that request again. Host load (`host_other_cpu_cores`) and energy (`energy`) are unmeasured
 over requests the journal answered.
 
 The journal answers only a round of the same identity: protocol and crit-eval version, model and suite, adapter
@@ -468,6 +544,7 @@ series, and a baseline compares only with results of its prepared data, suite an
 
 | Protocol | crit-eval releases | What it brought |
 | --- | --- | --- |
+| `crit-eval-v0.10.6` | 0.10.6 | A server that [reuses prompts without reporting it](#setting-up-the-server) is refused. The [generality gate](MEASUREMENTS.md#held-out-prompts-and-generality) measures the baseline again beside the candidate; a result from before it keeps its verdict, named as the old rule's. No score moves |
 | `crit-eval-v0.10.5` | 0.10.5 | Models that write [canvases](MEASUREMENTS.md#canvas-models) are measured; no other model's score moves |
 | `crit-eval-v0.10.3` | 0.10.3, 0.10.4 | A run that names no exactness setting judges in `relaxed` instead of `strict`; results of one setting compare across the series |
 | `crit-eval-v0.10.2` | 0.10.2 | The concurrency part's [open loop](MEASUREMENTS.md#open-loop) and the [image cases](MEASUREMENTS.md#images), reported and never judged |

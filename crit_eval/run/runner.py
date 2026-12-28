@@ -2,6 +2,7 @@
 import datetime
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 
 from .. import (CONTRACT, EVAL_DIR, RAM_HEADROOM_GIB, VRAM_HEADROOM_GIB, __version__, load_json, machine_settings,
                 portable_path, write_json, prefill_cases)
@@ -11,7 +12,7 @@ from . import energy, host, journal
 from ..reports import status
 from ..limits.batched import batch_terms
 from ..limits.ceiling import best_rates, model_ceiling, model_config
-from .chat import Server
+from .chat import Server, ServerFault
 from .concurrency import run_concurrency
 from .images import run_images
 from .deadline import Hung, RequestDeadline
@@ -23,11 +24,15 @@ from ..limits import devices as device_set
 from .pin import load_continuations
 from ..quality.prepare import PREPARED, check_prepared, check_template, model_description
 from ..quality.reference import scores_identity
+from .ab import release
 from .adapters import file_sha256, load_adapter, native_identity, open_engine, plain_on_engine
 from .forks import judge_forks
+from .generality import missing_packages, opened_by, package_facts, run_generality, unmeasured
 from .history import compare_followup, compare_history, history_cases, history_outputs, run_followup
 from .jitter import new_seed, record as jitter_record
 from .tracks import closed as closed_track, engine_loads, mode_budgets
+from .clock import Watch
+from .prompt_reuse import check_prompt_reuse
 from .start import start_of, start_text
 from .long_context import (compare_lower, context_requirement, run_context, run_lower_context, run_required_again,
                            run_retrieval)
@@ -49,7 +54,7 @@ SPECULATIVE_MATCH = fixed.SPECULATIVE_MATCH   # must speculative greedy output e
 VRAM_HEADROOM_BYTES = round(VRAM_HEADROOM_GIB * GIB)
 
 PARTS = ("speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "concurrency",
-         "images")
+         "images", "generality")
 
 
 class PartTimes:
@@ -60,6 +65,7 @@ class PartTimes:
     of the round's journal."""
 
     def __init__(self):
+        self.clocks = Watch()   # the system's clock against the one the run is timed with (crit_eval.run.clock)
         self.started = journal.clock()
         self.parts = {}
 
@@ -75,7 +81,8 @@ class PartTimes:
             self.parts[name] = round(self.parts.get(name, 0.0) + journal.clock() - started, 3)
 
     def record(self):
-        return {"parts": dict(self.parts), "total_seconds": round(journal.clock() - self.started, 3)}
+        return {"parts": dict(self.parts), "total_seconds": round(journal.clock() - self.started, 3),
+                "clock": self.clocks.report()}
 
     def summary(self):
         return ", ".join(f"{name} {seconds:.0f} s" for name, seconds in self.parts.items())
@@ -105,7 +112,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         context_reserve_bytes=None,
         abort_disturbed=True, url=None, served_model=None, requested_context=None, context_basis=None, profile=None,
         chat_template=None, attribute_drift=False, adaptive_sampled=False, quality_mode=fixed.DEFAULT_QUALITY_MODE,
-        stage=None, certify=False, budget_seconds=None, journaled=True, resume=None, identity=None, jitter_seed=None):
+        stage=None, certify=False, budget_seconds=None, journaled=True, resume=None, identity=None, jitter_seed=None,
+        package=None, baseline_package=None):
     """adapter: the eval-v1 adapter file, or an object that opens engines as an adapter module does
     (create_eval_engine), its `server` naming them in the result (crit run eval serves a candidate per engine); with
     url instead, the engine behind that OpenAI-compatible server (crit_eval.run.chat), served_model naming its model.
@@ -129,8 +137,9 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     capped at requested_context (the user's wanted context); context_basis: the run's record of how its kv_tokens came
     about. The `context` part measures the long-context curve and the retrieval check up to it and the speed cases
     again at a lower context.
-    The `heldout` part decodes the held-out prompts; with a baseline that measured them, the generality gate judges
-    them. The `history` part repeats protocol history's cases right after the engine opens and after every other
+    The `heldout` part decodes the held-out prompts. The `generality` part, on a certified or full run, decodes them
+    again on package and baseline_package (crit package folders, this engine's and the baseline's) by turns, which the
+    generality gate judges; without both the gate is unmeasured. The `history` part repeats protocol history's cases right after the engine opens and after every other
     part ran on it.
     abort_disturbed: stop the round when a speed case's repetitions show a disturbed device (protocol
     speed.disturbed_spread); the result then holds what was measured and `aborted`, and no status.
@@ -211,7 +220,7 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         settings = {**settings, "curve_points": rules[profile]["curve"], "measure_lower": rules[profile]["lower_context"],
                     "retrieval": {**settings["retrieval"], "points": rules[profile]["retrieval_points"]}}
         if rules[profile].get("heldout") is False and "heldout" in parts:
-            parts = tuple(part for part in parts if part != "heldout")
+            parts = tuple(part for part in parts if part not in ("heldout", "generality"))
             settings["heldout_skipped"] = f"the {profile} profile measures no held-out prompts: their gate needs a baseline"
         profile_sampled = rules[profile].get("sampled_repetitions")
     else:
@@ -316,7 +325,9 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
                       "context_tokens": required, "requirements": result["requirements"],
                       "abort_disturbed": abort_disturbed, "adaptive_sampled": adaptive_sampled,
                       "attribute_drift": attribute_drift, "device": (device or {}).get("device"),
-                      "jitter_seed": jitter["seed"], **({"caller": identity} if identity else {})}
+                      "jitter_seed": jitter["seed"],
+                      "packages": [package_facts(p)["manifest_sha256"] if p else None for p in (package, baseline_package)],
+                      **({"caller": identity} if identity else {})}
     written = journal.Journal(journal.path_for(out), round_identity, resume, log) if journaled else None
     try:
         with written or _nothing():
@@ -327,7 +338,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
                                 device, ceiling, baseline, out, reference_scores, sampled_repetitions, times,
                                 reference_spread, attribute_drift, adaptive_sampled, staged, reference_allowance,
                                 reference_qualification,
-                                quality_spec(thresholds, quality_budget, quality_mode, reference_allowance))
+                                quality_spec(thresholds, quality_budget, quality_mode, reference_allowance),
+                                package, baseline_package)
             except (Disturbed, Hung) as error:
                 # What the run measured until then stays in the result, marked aborted.
                 log(f"aborted: {error}")
@@ -337,7 +349,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
             except BaseException as error:
                 # Interrupted or failed: what it measured stays too, and the journal says how it ended.
                 reason = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
-                log(f"aborted: {reason}" + (f": {type(error).__name__}: {error}" if reason == "failed" else ""))
+                log(f"aborted: {error}" if isinstance(error, ServerFault) else
+                    f"aborted: {reason}" + (f": {type(error).__name__}: {error}" if reason == "failed" else ""))
                 _stopped(result, times, out, written, reason, f"{type(error).__name__}: {error}"[:2000])
                 raise
     finally:
@@ -432,7 +445,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
              required, settings, speculative_match, disturbed, bandwidth_gbs, device, ceiling, baseline,
              out, reference_scores=None, sampled_repetitions=None, times=None, reference_spread=None,
              attribute_drift=False, adaptive_sampled=False, staged=None, reference_allowance=None,
-             reference_qualification=None, quality_terms=None):
+             reference_qualification=None, quality_terms=None, package=None, baseline_package=None):
     times = times or PartTimes()
     lower = None
     # A staged run measures the lower context in its stage 3, after its engine closed.
@@ -525,6 +538,7 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
                 with times.part("history"):
                     fresh = history_outputs(engine, cases)
                 log("history: fresh outputs of " + (", ".join(fresh) or "no case (none fits the engine)"))
+            check_prompt_reuse(engine, protocol, parts, result, times, log)
             if "followup" in parts:
                 with times.part("followup"):
                     result["followup"] = run_followup(engine, info, prepared, protocol, log)
@@ -704,6 +718,24 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
             with times.part("speculative_match"):
                 result["speculative_match"] = run_speculative_match(module, model, config, prepared, result["speed"], log,
                                                     speculative_match, context_tokens=required)
+    if "generality" in parts:
+        # protocol heldout.generality: after everything else, so no other figure sees it, on two engines of its own.
+        reason = (missing_packages(package, baseline_package, baseline)
+                  or ("the run stopped early" if result.get("stopped_early") else None)
+                  or (None if staged is None or staged["certify"] or "speed" not in parts else
+                      "the paired comparison runs on a certified or full run (--certify, --stage full)"))
+        if reason:
+            result["generality"] = unmeasured(reason)
+        else:
+            if not isinstance(module, ModuleType):
+                release([module])   # a caller's own opener (crit run eval's server) gives the device back
+            with times.part("generality"):
+                result["generality"] = run_generality(package, baseline_package, model, prepared, protocol,
+                                                      settings["jitter"], required, log,
+                                                      (baseline or {}).get("label"))
+            release([opened_by(package)[0]])
+    elif "heldout" in result:
+        result["generality"] = unmeasured(settings.get("heldout_skipped") or "the generality part was not run")
     if lower is not None and "speed" in lower:
         first = compare_lower(result["speed"], lower["speed"], lower["context"], settings)
         again = lower.get("required_again")
@@ -823,6 +855,8 @@ def _measure(result, module, model, config, prepared, protocol, parts, warmups, 
             log(f"quality: {line}")
     result["timing"] = times.record()
     log(f"timing: {times.summary()}; total {result['timing']['total_seconds']:.0f} s")
+    if result["timing"]["clock"]["problem"]:
+        log(f"clock: {result['timing']['clock']['problem']}")
     written = journal.active()
     if written is not None:
         written.end("completed")
@@ -863,14 +897,16 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
         result["context"]["fit"] = memory_fit(memory.get("after_load"), info, required)
     sampled = "speed" in parts and hasattr(engine, "generate_sampled")
     shared = "speculative_match" in parts and "speed" in parts and plain_on_engine(engine, info)
-    # The held-out prompts run in stage 1, so a candidate's first staged Eval measures them and a later candidate's
-    # generality gate has a baseline that did (protocol stages 1).
+    # The held-out prompts run in stage 1, so every candidate's Eval reports them (protocol stages 1).
     heldout = "heldout" in parts
     lower = "context" in parts and "speed" in parts and bool(required) and not isinstance(module, Server)
     # Which run part each timing part belongs to: a part the run leaves out costs nothing.
     owner = {"followup_again": "followup", "retrieval": "context", "sampled_speed": "speed",
              "lower_context": "context", "history_again": "history"}
-    planned = {stage: {name: rows for name, rows in found.items() if owner.get(name, name) in parts}
+    # Quality texts an engine cannot score, or nothing can judge, take no time: the budget keeps none for them.
+    scoring = reference_scores is not None and callable(getattr(engine, "score", None))
+    planned = {stage: {name: rows for name, rows in found.items() if owner.get(name, name) in parts
+                       and (scoring or name != "quality")}
                for stage, found in stage_requests(prepared, protocol, required, info, settings, sampled, shared,
                                                   heldout, lower, certify).items()}
 
@@ -920,6 +956,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
         with times.part("history"):
             fresh = history_outputs(engine, cases)
         log("history: fresh outputs of " + (", ".join(fresh) or "no case (none fits the engine)"))
+    check_prompt_reuse(engine, protocol, parts, result, times, log)
     text = decode_text(info, continuations)
     if "speed" in parts:
         with times.part("speed"), counters.window("speed"):
@@ -932,8 +969,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
             log(f"speed: first token of the shortest prompt ({result['speed']['ttft_floor_case']}) after "
                 f"{result['speed']['ttft_floor_ms']:,.0f} ms")
     if heldout:
-        # protocol stages 1: the held-out prompts on every candidate, so the first staged Eval is a baseline that
-        # measured them (protocol heldout.generality).
+        # protocol stages 1: the held-out prompts on every candidate, reported; the generality gate has rounds of its own.
         with times.part("heldout"):
             result["heldout"] = run_heldout(engine, info, prepared, protocol, log, settings["jitter"])
     if sampled and "speed" in parts:
@@ -955,7 +991,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
         first, total = [], 0.0
         tail = expected(planned[1].get("history_again", [])) or 0.0
         for name in quality_sets(prepared, short):
-            need = expected(quality_rows(prepared, protocol, info, [name])) if budget is not None else None
+            need = expected(quality_rows(prepared, protocol, info, [name])) if scoring and budget is not None else None
             if need is not None and elapsed() + total + need + tail > budget:
                 over[name] = (f"over budget: about {duration(need)} with "
                               f"{duration(max(0.0, budget - elapsed() - total - tail))} left")

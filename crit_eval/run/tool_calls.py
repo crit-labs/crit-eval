@@ -7,7 +7,7 @@ from ..limits.context import token_text
 
 # The speed case kinds whose prompts define tools (suite/speed.json).
 KINDS = ("tool-call", "agent")
-OPEN, CLOSE = "<tool_call>", "</tool_call>"
+OPEN = re.compile(r"<tool_call(:\w+)?>")   # some templates end every tag's name alike (<tool_call:opensource>)
 FUNCTION = re.compile(r"<function=([^>\n]+)>(.*?)</function>", re.S)
 PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 JSON_TYPES = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,), "array": (list,),
@@ -16,12 +16,20 @@ JSON_TYPES = {"string": (str,), "integer": (int,), "number": (int, float), "bool
 
 def template_format(prompt_text):
     """The tool-call format the chat template renders and asks for, read from a prompt that defines tools: "json"
-    (<tool_call> holding {"name": ..., "arguments": {...}}, Qwen3 and Hermes) or "xml" (<tool_call> holding
-    <function=NAME> with a <parameter=KEY> block per argument, Qwen3.5 on and Qwen3-Coder); None for any other."""
-    at = prompt_text.find(OPEN)
-    if at < 0:
+    (<tool_call> holding {"name": ..., "arguments": {...}}, Qwen3 and Hermes), "xml" (<tool_call> holding
+    <function=NAME> with a <parameter=KEY> block per argument, Qwen3.5 on and Qwen3-Coder) or "pairs" (<tool_call>
+    holding NAME, then <arg_key>KEY</arg_key><arg_value>VALUE</arg_value> per argument, GLM), with the suffix the
+    template ends its tags' names with ("pairs:opensource", Hy4.1-flash); None for any other."""
+    # a mention of the tags themselves holds nothing ("within <tool_call></tool_call> XML tags:", Qwen3)
+    found = next((tag for tag in OPEN.finditer(prompt_text)
+                  if not prompt_text.startswith("</tool_call", tag.end())), None)
+    if not found:
         return None
-    rest = prompt_text[at + len(OPEN):].lstrip()
+    rest, suffix = prompt_text[found.end():].lstrip(), found[1] or ""
+    if re.match(rf"[^<]*<arg_key{suffix}>", rest):
+        return "pairs" + suffix
+    if suffix:
+        return None
     return "xml" if rest.startswith("<function=") else "json" if rest.startswith("{") else None
 
 
@@ -31,7 +39,7 @@ def _typed(value, kind):
 
 
 def _xml_value(text, kind):
-    """A <parameter> block's text as its declared type, as a Qwen3-Coder parser reads it; ValueError when it is none."""
+    """An argument's text (a <parameter> block's, an <arg_value>'s) as its declared type, as a Qwen3-Coder parser reads it; ValueError when it is none."""
     if kind in (None, "string"):
         return text
     if kind == "boolean":
@@ -63,6 +71,29 @@ def judge(name, arguments, tools):
     return f"required argument {missing[0]!r} is missing" if missing else None
 
 
+def _parse_pairs(body, suffix, tools):
+    """_parse for the "pairs" format, whose tags' names end in `suffix`."""
+    key, value = (rf"<{tag}{suffix}>(.*?)</{tag}{suffix}>" for tag in ("arg_key", "arg_value"))
+    name, _, _ = body.partition(f"<arg_key{suffix}>")
+    pair, rest = re.compile(rf"{key}\s*{value}", re.S), body[len(name):]
+    name = name.strip()
+    if not name or "<" in name:
+        return None, "it names no tool"
+    properties = ((tools.get(name) or {}).get("parameters") or {}).get("properties") or {}
+    arguments = {}
+    for written, text in pair.findall(rest):
+        written = written.strip()
+        if written in arguments:
+            return name, f"argument {written!r} is given twice"
+        try:
+            arguments[written] = _xml_value(text, (properties.get(written) or {}).get("type"))
+        except ValueError as error:
+            return name, f"argument {written!r}: {error}"
+    if pair.sub("", rest).strip():
+        return name, "text outside its <arg_key> and <arg_value> pairs"
+    return name, judge(name, arguments, tools)
+
+
 def _parse(body, fmt, tools):
     """(name, reason or None) of one <tool_call> block's body."""
     if fmt == "json":
@@ -79,6 +110,8 @@ def _parse(body, fmt, tools):
             except ValueError:
                 return call["name"], "its arguments do not parse"
         return call["name"], judge(call["name"], arguments, tools)
+    if fmt.startswith("pairs"):
+        return _parse_pairs(body, fmt.removeprefix("pairs"), tools)
     found = FUNCTION.fullmatch(body.strip())
     if not found:
         return None, "it holds no single <function=...> block"
@@ -99,19 +132,21 @@ def count(text, fmt, tools, finished, served=()):
     """The calls in `text` (the reply up to the model's first end token) and those a server parsed itself (served:
     [{"name", "arguments" (a JSON string)}]): valid, invalid, and truncated, a call the output-token limit cut
     (finished False: the reply reached no end token), which is not counted as invalid."""
+    suffix = fmt.removeprefix("pairs") if fmt.startswith("pairs") else ""
+    opened, closed = f"<tool_call{suffix}>", f"</tool_call{suffix}>"
     calls, at = [], 0
     while True:
-        start = text.find(OPEN, at)
+        start = text.find(opened, at)
         if start < 0:
             break
-        end = text.find(CLOSE, start)
+        end = text.find(closed, start)
         if end < 0:
             calls.append({"name": None, "state": "invalid" if finished else "truncated",
                           "reason": "no </tool_call> before the end token" if finished else "cut by the output limit"})
             break
-        name, reason = _parse(text[start + len(OPEN):end], fmt, tools)
+        name, reason = _parse(text[start + len(opened):end], fmt, tools)
         calls.append({"name": name, "state": "invalid" if reason else "valid", **({"reason": reason} if reason else {})})
-        at = end + len(CLOSE)
+        at = end + len(closed)
     for call in served:
         try:
             arguments = json.loads(call.get("arguments") or "{}")
@@ -140,8 +175,8 @@ def case_tool_calls(case, tokens, sample, prepared):
     fmt = template_format(token_text(case["prompt_ids"], strings))
     if fmt is None:
         return {"status": "unmeasured",
-                "reason": "the chat template's tool-call format is not one crit-eval parses (<tool_call> holding JSON "
-                          "or a <function=...> block)"}
+                "reason": "the chat template's tool-call format is not one crit-eval parses (<tool_call> holding JSON, "
+                          "a <function=...> block or <arg_key> and <arg_value> pairs)"}
     stops = set(prepared.get("stop_ids") or [])
     served = (sample or {}).get("served")
     finished = (served.get("finish_reason") != "length" if served is not None

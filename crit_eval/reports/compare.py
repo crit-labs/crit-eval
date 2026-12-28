@@ -50,6 +50,9 @@ def compare(paths):
         rows.append(("Exactness", settings))
         warn.append("Results were judged in different exactness settings; the gates that judge forks and the honesty "
                     "check are not comparable.")
+    if any((r.get("status") or {}).get("speed_only") for r in results):
+        rows.append(("Scope", ["speed only (quality unmeasured)" if (r.get("status") or {}).get("speed_only") else
+                               "speed and quality" if (r.get("quality") or {}).get("sets") else "–" for r in results]))
     texts = [decode_text_identity(r) for r in results]
     rows.append(("Decode text", ["–" if t is None else ("pinned " + t[:12]) if t != "generated" else "own output"
                                  for t in texts]))
@@ -232,7 +235,8 @@ def _gates(gates):
         return "–"
     failed = [g["name"] for g in gates if g["state"] == "fail"]
     unmeasured = [g["name"] for g in gates if g["state"] == "unmeasured"]
-    return ("fail: " + ", ".join(failed) if failed else "unmeasured: " + ", ".join(unmeasured) if unmeasured else "pass")
+    return "; ".join(f"{state}: {', '.join(names)}" for state, names in (("fail", failed), ("unmeasured", unmeasured))
+                     if names) or "pass"
 
 
 def _sampling(sampled):

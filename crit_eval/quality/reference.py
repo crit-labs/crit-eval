@@ -1431,8 +1431,9 @@ class StreamingReference:
         is more, made before each chunk and at each load (released first: the layer whose next call is furthest away
         in the order each chunk calls them, as the first chunk recorded it; a looped span longer than the resident
         layers missed on every call when the layer called longest ago went first), each chunk as large as the margin
-        holds its tensors (_called_chunk). Returns per text (its chunks' ids, their final hidden states [1][n][hidden]
-        on the CPU: the forward's own output, its tail included)."""
+        holds its tensors (_called_chunk). A forward that returns no cache runs the text whole. Returns per text (its
+        chunks' ids, their final hidden states [1][n][hidden] on the CPU: the forward's own output, its tail
+        included)."""
         torch = self.torch
         resident = {}   # layer index -> the loaded layer
         margin = self._called_margin()
@@ -1485,7 +1486,9 @@ class StreamingReference:
                 self._implementation(self.chunked if t in long else "eager")
                 size = self._called_chunk(chunk, len(ids), margin)
                 cut = [ids[c:c + size] for c in range(0, len(ids), size)]
-                for piece in cut:
+                pending = list(cut)
+                while pending:
+                    piece = pending.pop(0)
                     check()
                     at[0] = 0
                     while resident and free() < room[0]:
@@ -1498,6 +1501,12 @@ class StreamingReference:
                     if cuda:   # its peak over its start, the layers it loaded included (the safe side)
                         room[0] = max(margin, int(1.5 * (torch.cuda.max_memory_allocated(self.device) - before)))
                     cache = getattr(out, "past_key_values", None) or getattr(out, "cache", None)
+                    if cache is None and pending:   # the next chunk would start cold: the text is one pass instead
+                        log(f"texts called: text {t + 1}/{len(texts)}: the forward gives no cache to resume; the "
+                            "text runs whole")
+                        cut, pending = [ids], [ids]
+                        del out
+                        continue
                     hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
                     pieces.append(hidden.to("cpu"))
                     del out
@@ -2248,7 +2257,15 @@ def release_device():
 
 
 def score_data(model, data, log=print, check=lambda: None, allowance=True, baseline=True, canaries=False):
-    """Score the data's quality texts (_score_data), then hand the device memory back (release_device)."""
+    """Score the data's quality texts (_score_data) in a process of its own (crit_eval.quality.apart), so a caller that
+    measures an engine next holds nothing on the device."""
+    from .apart import score
+    return score(model, data, log, check, allowance=allowance, baseline=baseline, canaries=canaries)
+
+
+def score_here(model, data, log=print, check=lambda: None, allowance=True, baseline=True, canaries=False):
+    """Score the data's quality texts (_score_data) in this process, then hand the device memory back
+    (release_device)."""
     try:
         return _score_data(model, data, log, check, allowance, baseline, canaries)
     finally:

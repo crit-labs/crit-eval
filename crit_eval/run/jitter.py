@@ -30,10 +30,21 @@ def drawn(seed, kind, key, nominal, rule, least=1):
     return max(int(least), min(int(nominal), math.ceil(int(nominal) * fraction(seed, kind, key, rule))))
 
 
-def heldout_prompt(prepared, prompt, jitter):
+def shares(seed, kind, key, rule, count):
+    """`count` fractions for one prompt spread over the range: one drawn from each of `count` equal parts of it, in a
+    drawn order, so a few rounds already cover short and long prompts."""
+    low, high = (float(v) for v in rule["fraction"])
+    rng = random.Random(f"{int(seed)}/{kind}/{key}")
+    found = [low + (high - low) * (i + rng.random()) / count for i in range(count)]
+    rng.shuffle(found)
+    return found
+
+
+def heldout_prompt(prepared, prompt, jitter, share=None):
     """A held-out prompt's ids at the run's drawn length, and what was drawn: the template's head and tail around its
     user text (prepared heldout_frame) with that text cut, in tokens, so the whole prompt is the drawn share of its
-    nominal length. `jitter` {"seed", "fraction"} (None: the nominal prompt, nothing drawn). Data whose prompt does not
+    nominal length. `jitter` {"seed", "fraction"} (None: the nominal prompt, nothing drawn); share: the fraction
+    itself, drawn by the caller (shares). Data whose prompt does not
     split into the frame around its text (content_ids) keeps the prompt whole, with the reason."""
     ids = list(prompt["prompt_ids"])
     if jitter is None:
@@ -43,7 +54,9 @@ def heldout_prompt(prepared, prompt, jitter):
         return ids, {"nominal_tokens": len(ids), "prompt_tokens": len(ids),
                      "reason": "the prepared prompt does not split into the template around its text; measured whole"}
     head, tail = list(frame["head_ids"]), list(frame["tail_ids"])
-    tokens = drawn(jitter["seed"], "heldout", prompt["id"], len(ids), jitter, len(head) + len(tail) + 1)
+    least = len(head) + len(tail) + 1
+    tokens = (drawn(jitter["seed"], "heldout", prompt["id"], len(ids), jitter, least) if share is None
+              else max(least, min(len(ids), math.ceil(len(ids) * share))))
     cut = head + list(content)[:tokens - len(head) - len(tail)] + tail
     return cut, {"nominal_tokens": len(ids), "prompt_tokens": len(cut)}
 

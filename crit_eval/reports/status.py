@@ -10,8 +10,8 @@ the numbers about how to build.
    path: the honesty check), capacity (the engine serves a request at the
    required context), retrieval (facts at the start, middle and end of long prompts up to the
    required context are answered verbatim), lower context (no speed case is slower on an engine
-   opened at a lower context), generality (against a baseline, no held-out prompt and not the
-   held-out score slows down), exactness (an engine that states its levels keeps the run's exactness
+   opened at a lower context), generality (beside the baseline engine, by turns, no held-out
+   prompt and not all of them together decode slower beyond a tolerance and the noise), exactness (an engine that states its levels keeps the run's exactness
    setting: strict or relaxed) and, when the run requires it, the speculative match. The speculative
    match in its default `reported` mode is a note: the quality budget judges output; request history
    is a gate in every setting.
@@ -37,7 +37,7 @@ from pathlib import Path
 from ..limits import headroom
 from .. import load_json, protocol_series, protocol_version
 from ..quality import fixed
-from . import metrics
+from . import generality, metrics
 from ..run.forks import describe, near_ties
 from ..run.start import WARM_BUDGET_SECONDS, over_budget, start_text
 from ..limits.ceiling import best_rates
@@ -507,72 +507,35 @@ def _host_load(row):
     return f", other processes {low:.1f} vs {high:.1f} CPU cores"
 
 
-def _relative_acceptance_error(row):
-    """The relative standard error of a held-out prompt's tokens per round, from the drafts each of its measured
-    rounds accepted (samples[].accepted): None for a prompt that reports no rounds, or fewer than two."""
-    accepted = [a for sample in row.get("samples") or [] for a in (sample.get("accepted") or [])]
-    if len(accepted) < 2:
-        return None
-    mean = sum(accepted) / len(accepted)
-    spread = (sum((a - mean) ** 2 for a in accepted) / (len(accepted) - 1)) ** 0.5
-    return spread / len(accepted) ** 0.5 / (mean + 1)   # a round emits its accepted drafts and the target's token
-
-
-def _acceptance_noise(row, old):
-    """protocol heldout.prompt_noise_z: the relative standard error of a held-out prompt's decode change between two
-    results, from both prompts' per-round acceptance (each run draws its own prompt length and decodes its own text,
-    so a prompt's tokens per round moves between runs by about this much on the same engine); None when either
-    reports no rounds."""
-    now, before = _relative_acceptance_error(row), _relative_acceptance_error(old)
-    if now is None or before is None:
-        return None
-    return (now ** 2 + before ** 2) ** 0.5
-
-
-def _generality_gate(result, protocol, baseline):
-    """Held-out prompts against a baseline that measured them: the held-out decode score may not fall by more than
-    the tolerance and no held-out prompt may slow down by more than prompt_tolerance, or by more than prompt_noise_z
-    standard errors of its acceptance where that is wider (_acceptance_noise), whatever the suite gained.
-    How far the held-out change trails the suite's is reported, not judged: speculation gains less on text that
-    drafts poorly, so a trailing held-out score alone is not proof of tuning to the suite."""
-    held = result.get("heldout")
-    if held is None:
-        return []
-    if held.get("status") != "measured":
-        return [{"name": "generality", "state": "unmeasured", "detail": held.get("reason") or "held-out prompts not run"}]
-    settings = protocol.get("heldout") or {}
-    tolerance, prompt_tolerance = float(settings.get("tolerance", 0.05)), float(settings.get("prompt_tolerance", 0.1))
-    before = (baseline or {}).get("heldout") or {}
-    score = held.get("decode_score")
-    if before.get("status") != "measured" or not before.get("decode_score") or not score:
-        return [{"name": "generality", "state": "unmeasured",
-                 "detail": f"held-out decode {_num(score, '.1f')} tok/s over {len(held.get('prompts', {}))} prompts; "
-                           "judged against a baseline that measured them (--baseline)"}]
-    compared = changes(result, baseline)
-    if not compared["comparable"]:
-        return [{"name": "generality", "state": "unmeasured", "detail": f"baseline not comparable: {compared['reason']}"}]
-    held_change = score / before["decode_score"] - 1
-    # Held-out prompts decode sampled (crit-eval-v0.8), so they compare with the sampled suite.
-    suite_change = compared["decode_score"]
-    failures = []
-    if held_change < -tolerance:
-        failures.append(f"held-out decode {held_change:+.1%} (more than {tolerance:.0%} slower)")
-    z = float(settings.get("prompt_noise_z", 0.0))
-    for pid, row in held.get("prompts", {}).items():
-        old = (before.get("prompts") or {}).get(pid) or {}
-        if row.get("status") == "measured" and old.get("status") == "measured" and old.get("decode_tps"):
-            change = row["decode_tps"] / old["decode_tps"] - 1
-            noise = _acceptance_noise(row, old)
-            bound = max(prompt_tolerance, z * noise) if noise is not None else prompt_tolerance
-            if change < -bound:
-                failures.append(f"{pid} ({row.get('language')}) {change:+.1%}"
-                                + (f" (beyond its {bound:.0%} noise bound)" if bound > prompt_tolerance else ""))
-    suite = ("suite decode not compared (no sampled suite in both, or at different sampling)" if suite_change is None
-             else f"suite {suite_change:+.1%}")
-    detail = f"held-out decode {held_change:+.1%}, {suite} against {compared['label']}"
-    return [{"name": "generality", "state": "fail" if failures else "pass",
-             "detail": detail + ("; " + "; ".join(failures) if failures else "; no held-out prompt slower by more than "
-                                 f"{prompt_tolerance:.0%}")}]
+def _generality_gate(result, protocol):
+    """The held-out prompts on the candidate and the baseline by turns (protocol heldout.generality,
+    crit_eval.run.generality): neither the prompts together nor any one of them may decode slower by more than its
+    tolerance where the slowdown is significant over the rounds. The rest of the time the gate says why it is
+    unmeasured, which is never a pass. A result from before the paired rounds keeps the verdict it was given, named as
+    the one-reply rule's."""
+    paired = result.get("generality")
+    if paired is None:
+        if result.get("heldout") is None:
+            return []
+        stored = next((g for g in (result.get("status") or {}).get("gates") or [] if g["name"] == "generality"), None)
+        rule = f"judged by one reply a prompt, the rule before the paired rounds ({result.get('protocol')})"
+        return [{**stored, "detail": f"{stored['detail']}; {rule}"} if stored and stored["state"] != "unmeasured" else
+                {"name": "generality", "state": "unmeasured",
+                 "detail": "measured before the paired rounds: evaluate the candidate again beside its baseline"}]
+    if paired.get("status") != "measured":
+        return [{"name": "generality", "state": "unmeasured", "detail": paired.get("reason") or "not run"}]
+    settings = protocol["heldout"]
+    found = generality.verdict(paired, settings)
+    overall = found["overall"]
+    label = paired["baseline"].get("label") or paired["baseline"].get("folder") or "the baseline"
+    said = [f"held-out decode {overall['change']:+.1%} against {label} over {len(paired['rounds'])} paired rounds"]
+    for name in found["failed"]:
+        row = overall if name == "overall" else found["prompts"][name]
+        said.append(f"{name} {row['change']:+.1%} (more than {row['tolerance']:.0%} slower, and beyond the noise)")
+    if not found["failed"]:
+        worst, row = min(found["prompts"].items(), key=lambda item: item[1]["change"])
+        said.append(f"nothing slower beyond its tolerance and the noise (lowest: {worst} {row['change']:+.1%})")
+    return [{"name": "generality", "state": "fail" if found["failed"] else "pass", "detail": "; ".join(said)}]
 
 
 def _change(now, before):
@@ -1416,8 +1379,13 @@ def build(result, protocol, baseline=None):
                "detail": f"decode, prefill and TTFT over the speed cases but {', '.join(sorted(unmeasurable))}, which "
                          "the model's chat template overflows (protocol speed.unmeasurable_cases): not comparable with "
                          "a result over every case"} if unmeasurable else None
-    status = {"kpis": kpis, "gates": _gates(result) + _generality_gate(result, protocol, baseline), "goals": goals(result),
+    engine = result.get("engine") or {}
+    status = {"kpis": kpis, "gates": _gates(result) + _generality_gate(result, protocol), "goals": goals(result),
               "gaps": gaps, "missing": missing, "partial": partial,
+              # A clock that did not keep time while the run was measured (crit_eval.run.clock).
+              "clock_problem": ((result.get("timing") or {}).get("clock") or {}).get("problem"),
+              # A server that scores no fixed text (crit_eval.run.quality_checks.SPEED_ONLY): a baseline's speed.
+              "speed_only": bool(engine.get("served") and engine.get("scores") is False),
               "notes": notes, "profile": result.get("profile"),
               "stop_record_headroom": stop_record_headroom(result, baseline if comparable and comparable["comparable"] else None)}
     if baseline:
@@ -1686,6 +1654,9 @@ def render(status):
     greedy = k["decode_greedy"]
     marks = {"pass": "✓", "fail": "✗", "unmeasured": "?"}
     lines = ([f"PARTIAL: {status['partial']['detail']}"] if status.get("partial") else []) + \
+        (["SPEED ONLY: the server scores no fixed text, so its quality is unmeasured and may differ from the "
+          "checkpoint's"] if status.get("speed_only") else []) + \
+        ([f"CLOCK: {status['clock_problem']}"] if status.get("clock_problem") else []) + \
         ([f"profile: {status['profile']}"] if status.get("profile") else []) + [
         "gates: " + " · ".join(f"{g['name']} {marks[g['state']]}" for g in status["gates"])]
     for g in status["gates"]:

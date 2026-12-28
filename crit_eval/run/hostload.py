@@ -12,6 +12,8 @@ case during which other processes held more than max_other_cores is measured onc
 import os
 import time
 
+from .clock import now
+
 
 def _host_busy_seconds():
     """Busy CPU seconds of the whole host since boot, or None."""
@@ -44,7 +46,7 @@ class HostLoad:
     """start(), then cores() after the interval: average CPU cores other processes used, or None."""
 
     def start(self):
-        self.wall, self.host, self.own = time.perf_counter(), _host_busy_seconds(), _own_seconds()
+        self.wall, self.host, self.own = now(), _host_busy_seconds(), _own_seconds()
         self.replays = _replays()
         return self
 
@@ -52,7 +54,7 @@ class HostLoad:
         host = _host_busy_seconds()
         if host is None or self.host is None or _replays() != self.replays:
             return None   # requests a resumed round's journal answered: the host's load then is not theirs
-        wall = time.perf_counter() - self.wall
+        wall = now() - self.wall
         if wall <= 0:
             return None
         return max(0.0, (host - self.host) - (_own_seconds() - self.own)) / wall

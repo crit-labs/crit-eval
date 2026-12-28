@@ -433,6 +433,9 @@ class CharacterText:
         def decode(ids):
             return "".join(map(chr, ids))
 
+    def thinking_off(self, tools=None):
+        return {}
+
 
 class PrepareTests(unittest.TestCase):
     def test_model_identity_counts_index_shards_in_a_subfolder(self):
@@ -587,6 +590,7 @@ PROTOCOLS = {
     "crit-eval-v0.10.2": "dd67c7cc871e8e46092e2e3e12ac0f8a74cd2454b070be7a2ae07f62fa1329e3",  # release 0.10.2: the open loop and image cases, reported
     "crit-eval-v0.10.3": "28c48429130b5431a88f66cc7742ed67a24e3b31f02068ee26e7904bbd4221f9",  # release 0.10.3: relaxed is the default setting
     "crit-eval-v0.10.5": "081c6dc7124b93a580b30805231aa52de73a20228b97f4d0e3c2d1d0df29bccc",  # release 0.10.5: models that write canvases
+    "crit-eval-v0.10.6": "8c3466edfecfe71831b674ba6ba192b94f4be654b4e324c28d793d13605c5382",  # release 0.10.6: a server that reuses prompts unreported is refused; the generality gate measures the baseline beside the candidate
 }
 
 
@@ -1534,41 +1538,14 @@ class HeldoutTests(unittest.TestCase):
             gate = next(g for g in result["status"]["gates"] if g["name"] == "generality")
             self.assertEqual(gate["state"], "unmeasured")  # no baseline to judge against
 
-    def test_a_suite_gain_with_slower_held_out_prompts_fails(self):
-        baseline = self.result(100.0, 50.0)
-        self.assertEqual(self.gate(self.result(160.0, 45.0, {"zh": 44.0, "de": 46.0}), baseline)["state"], "fail")
-        # Trailing the suite's gain is reported, not failed: speculation gains less on text that drafts poorly.
-        gate = self.gate(self.result(144.0, 58.0), baseline)
-        self.assertEqual(gate["state"], "pass")
-        self.assertIn("suite +44.0%", gate["detail"])
-
-    def test_one_held_out_prompt_slowing_down_fails_even_when_the_mean_keeps_up(self):
-        baseline = self.result(100.0, 50.0)
-        gate = self.gate(self.result(100.0, 52.0, {"zh": 40.0, "de": 67.6}), baseline)
+    def test_a_result_from_before_the_paired_rounds_keeps_its_verdict_and_says_which_rule_gave_it(self):
+        old = {**self.result(100.0, 50.0), "protocol": "crit-eval-v0.10.5",
+               "status": {"gates": [{"name": "generality", "state": "fail", "detail": "rust -44.2%"}]}}
+        gate = self.gate(old, self.result(100.0, 50.0))
         self.assertEqual(gate["state"], "fail")
-        self.assertIn("zh", gate["detail"])
-
-    def test_a_prompt_drop_within_its_acceptance_noise_passes(self):
-        # 24 rounds accepting 0 to 4 drafts each: a 15% drop on one prompt is inside two standard errors of the change,
-        # while a steady prompt (every round accepting the same) is judged at prompt_tolerance alone.
-        def held(result, pid, accepted):
-            result["heldout"]["prompts"][pid]["samples"] = [{"accepted": accepted}]
-            return result
-        noisy = [0, 4, 1, 3, 0, 4, 2, 2, 0, 4, 1, 3] * 2
-        baseline = held(held(self.result(100.0, 50.0), "zh", noisy), "de", [2] * 24)
-        gate = self.gate(held(held(self.result(100.0, 49.0, {"zh": 42.5, "de": 57.0}), "zh", noisy), "de", [2] * 24),
-                         baseline)
-        self.assertEqual(gate["state"], "pass", gate["detail"])
-        steady = held(held(self.result(100.0, 49.0, {"zh": 57.0, "de": 42.5}), "zh", noisy), "de", [2] * 24)
-        gate = self.gate(steady, baseline)
-        self.assertEqual(gate["state"], "fail")
-        self.assertIn("de", gate["detail"])
-
-    def test_without_a_measured_baseline_the_gate_is_unmeasured(self):
-        self.assertEqual(self.gate(self.result(100.0, 50.0), None)["state"], "unmeasured")
-        old = self.result(100.0, 50.0)
-        del old["heldout"]
-        self.assertEqual(self.gate(self.result(100.0, 50.0), old)["state"], "unmeasured")
+        self.assertIn("one reply a prompt, the rule before the paired rounds (crit-eval-v0.10.5)", gate["detail"])
+        # One that never had a verdict gets none from an earlier result's single replies.
+        self.assertEqual(self.gate(self.result(100.0, 50.0), self.result(100.0, 90.0))["state"], "unmeasured")
 
 
 class RepetitionTests(unittest.TestCase):
@@ -1868,6 +1845,9 @@ class ToolCallTests(unittest.TestCase):
     def test_the_format_comes_from_the_rendered_prompt(self):
         self.assertEqual(tool_calls.template_format("# Tools\n<tool_call>\n<function=example_function_name>\n"), "xml")
         self.assertEqual(tool_calls.template_format('<tool_call>\n{"name": <function-name>, "arguments": ...}'), "json")
+        qwen3 = 'arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{"name": <function-name>, "arguments": ...}'
+        self.assertEqual(tool_calls.template_format(qwen3), "json")
+        self.assertIsNone(tool_calls.template_format("write calls within <tool_call></tool_call> tags"))
         self.assertIsNone(tool_calls.template_format("[TOOL_CALLS] read_file"))
         self.assertIsNone(tool_calls.template_format("no tools here"))
 
@@ -1889,6 +1869,28 @@ class ToolCallTests(unittest.TestCase):
         self.assertIn("required argument 'path'", found["calls"][4]["reason"])
         # An unclosed call before the end token is invalid, not truncated.
         self.assertEqual(tool_calls.count(cut, "xml", self.TOOLS, finished=True)["invalid"], 1)
+
+    def test_calls_of_a_name_and_argument_pairs(self):
+        for suffix in ("", ":opensource"):
+            def call(name, *pairs, stray=""):
+                return f"<tool_call{suffix}>{name}" + "".join(
+                    f"<arg_key{suffix}>{k}</arg_key{suffix}>\n<arg_value{suffix}>{v}</arg_value{suffix}>"
+                    for k, v in pairs) + f"{stray}</tool_call{suffix}>"
+            prompt = f"return an object like:\n<tool_call{suffix}>{{function-name}}<arg_key{suffix}>{{arg-key-1}}"
+            fmt = tool_calls.template_format(prompt)
+            self.assertEqual(fmt, "pairs" + suffix)
+            path = ("path", "a.py")
+            text = (call("read_file", path) + call("run_command", ("command", "ls"), ("timeout_seconds", 30))
+                    + call("run_command", ("command", "ls"), ("timeout_seconds", "soon")) + call("delete_file", path)
+                    + call("read_file") + call("read_file", path, path) + call("read_file", path, stray="and"))
+            found = tool_calls.count(text + f"<tool_call{suffix}>read_file<arg_key{suffix}>pa", fmt, self.TOOLS,
+                                     finished=False)
+            with self.subTest(suffix=suffix):
+                self.assertEqual([c["state"] for c in found["calls"]],
+                                 ["valid"] * 2 + ["invalid"] * 5 + ["truncated"])
+                for at, reason in ((2, "timeout_seconds"), (3, "names no defined tool"), (4, "required argument"),
+                                   (5, "given twice"), (6, "text outside")):
+                    self.assertIn(reason, found["calls"][at]["reason"])
 
     def test_json_calls_and_the_calls_a_server_parsed(self):
         text = ('<tool_call>\n{"name": "grep", "arguments": {"pattern": "def run", "path": "eval"}}\n</tool_call>'
@@ -4118,8 +4120,7 @@ class QualityTests(unittest.TestCase):
                          {"comparable": False, "reason": "measured with crit-eval-v5"})
         for other in (dict(before, suite_sha256="older suite"), dict(before, model_sha256="other")):
             self.assertFalse(status.changes(now, other)["comparable"])
-        # A baseline judged in the other quality mode does not compare: no KPI deltas, no generality gate against it,
-        # no stop record headroom from it. One that states no mode is refused, as every reader refuses it.
+        # A baseline judged in the other quality mode does not compare: no KPI deltas, no stop record headroom from it. One that states no mode is refused, as every reader refuses it.
         speed = dict(before, requirements={"quality_mode": "speed"})
         self.assertEqual(status.changes(now, speed),
                          {"comparable": False, "reason": "judged in quality mode speed, this result in preserve"})
@@ -4130,10 +4131,6 @@ class QualityTests(unittest.TestCase):
         starts = lambda found: [row["start"] for row in found["stop_record_headroom"]["kpis"]]  # noqa: E731
         self.assertTrue(any(starts(status.build(now, protocol, baseline=before))))
         self.assertFalse(any(starts(built)))
-        held = {"status": "measured", "decode_score": 50.0, "prompts": {"p": {}}}
-        gate = status._generality_gate(dict(now, heldout=held), protocol, dict(speed, heldout=held))
-        self.assertEqual([(g["state"], g["detail"]) for g in gate], [
-            ("unmeasured", "baseline not comparable: judged in quality mode speed, this result in preserve")])
         with self.assertRaisesRegex(ValueError, "quality_mode is None"):
             status.changes(now, dict(before, requirements={}))
 
@@ -5119,6 +5116,15 @@ class ReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(reference, "CALLED_FREE_SHARE", 1e-12):
             self.assert_scores_like_the_model(model, folder, ids, 4, valid_vocab=120)   # the head stored padded
             self.assertFalse(reference.StreamingReference(folder, "cpu").chained())
+            # a forward that hands back no cache: the text is one pass, never chunks that each start cold
+            forward = reference.StreamingReference._forward
+
+            def cacheless(self, *args, **kwargs):
+                out = forward(self, *args, **kwargs)
+                out.past_key_values = None
+                return out
+            with mock.patch.object(reference.StreamingReference, "_forward", cacheless):
+                self.assert_scores_like_the_model(model, folder, ids, 4, valid_vocab=120)
         # no room: a layer released at every load, the one whose next call is furthest away; blocks of 16 rows
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(reference.StreamingReference, "_called_margin", lambda self: 1 << 63), \
@@ -5309,7 +5315,7 @@ class HostLoadTest(unittest.TestCase):
         # Control the counter inputs, keeping HostLoad and its own-process reader real.
         with patch.object(hostload, "_host_busy_seconds", side_effect=host), \
                 patch.object(hostload.os, "times", side_effect=[os.times_result(t) for t in process]), \
-                patch.object(hostload.time, "perf_counter", side_effect=wall):
+                patch.object(hostload, "now", side_effect=wall):
             return hostload.HostLoad().start().cores()
 
     def test_counts_other_processes_not_this_one(self):
