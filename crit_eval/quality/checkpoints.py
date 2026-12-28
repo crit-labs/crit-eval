@@ -433,7 +433,7 @@ def scoring_refusal(model):
         source = open_model(model)
         config = source.config()
         if source.format == "gguf":
-            from ..architectures.gguf_layout import LAYOUTS
+            from ..architectures.gguf_layout import LAYOUTS, OWN_NAMES
             architecture = source.weights.architecture
             if architecture not in LAYOUTS:
                 return (f"GGUF architecture {architecture!r} has no layout rules in crit_eval.architectures.gguf_layout "
@@ -441,7 +441,7 @@ def scoring_refusal(model):
             if importlib.util.find_spec("gguf") is None:
                 return "the reference decodes a GGUF's tensors with the gguf package, which is not installed"
             import gguf
-            if architecture not in gguf.MODEL_ARCH_NAMES.values():
+            if architecture not in gguf.MODEL_ARCH_NAMES.values() and architecture not in OWN_NAMES:
                 return f"the installed gguf package does not know architecture {architecture!r}"
         else:
             refuse_unread(quantization_of(config))

@@ -32,7 +32,7 @@ SCORE_ROW_SECONDS = 3.5e-4
 # timing parts each runner part (crit_eval.run.runner PARTS) runs. A staged run (crit_eval.run.stages) runs stage 1's
 # history, speed, held-out prompts and quality first, then each later stage's parts.
 ORDER = ("lower_context", "load", "history", "followup", "speed", "sampled_speed", "sampling_check", "heldout",
-         "quality", "context", "retrieval", "speculative_match", "followup_again", "history_again", "forks", "concurrency")
+         "quality", "context", "retrieval", "speculative_match", "followup_again", "history_again", "forks", "concurrency", "generality")
 RUNS = {"speed": ("speed", "sampled_speed", "sampling_check"), "context": ("lower_context", "context", "retrieval"),
         "history": ("history", "history_again"), "followup": ("followup", "followup_again")}
 

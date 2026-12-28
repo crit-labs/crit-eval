@@ -117,7 +117,7 @@ An engine without a server is measured in process instead of through `--url`: a 
 | sampling | `sampling_check` | Whether sampled tokens follow the model's distribution |
 | request history | `history` | Whether the same greedy requests give the same tokens after a long request history |
 | prompt cache | `followup`, `headroom.followup` | Follow-up turns answered from a prompt cache: the same answer, their prefill and ttft, and the ttft against its floor with a prompt cache, one read of the weights where a turn adds a few tokens (the goal `followup_ttft`) |
-| held-out prompts | `heldout` | Speed on ten prompts in other languages and styles, never used for tuning |
+| held-out prompts | `heldout`, `generality` | Speed on ten prompts in other languages and styles, never used for tuning, and on a certified run the same prompts beside the baseline engine, by turns (a gate) |
 | concurrency | `concurrency` | For a server that runs several requests at once: 1 to 64 clients' aggregate tokens per second against its batched ceiling, their first tokens, whether every reply equals the serial one and whether the requests ran together (a gate), then requests at random arrival times below, near and above that capacity (reported) |
 | images | `images` | For an engine that takes images: the prompt tokens an image becomes, the first token and decode with it, and whether the reply changes with the image (reported, not judged) |
 | start | `start` | How long the engine took to open and, where it says so, in which steps (reported, not judged) |

@@ -48,6 +48,8 @@ class FakeImages(served.FakeChat):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/crit/score":   # Eval asks whether the server has the call: it has not
+            return self.send_error(404)
         self.server.requests.append(body)
         parts = [part for message in body["messages"] for part in message["content"]]
         tokens, seen = sum(len(part.get("text") or "") for part in parts), hashlib.sha256()

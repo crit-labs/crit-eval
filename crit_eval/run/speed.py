@@ -471,6 +471,12 @@ def cannot_sample(engine, prepared):
     return f"the engine does not apply the sampling's {', '.join(missing)}" if missing else None
 
 
+def heldout_reply(engine, prompt, ids, prepared, protocol, seed):
+    """One held-out prompt's sampled reply at `seed`, its text cut to `ids` (protocol requests.overrides.heldout)."""
+    return send(engine, case_request(prompt, "heldout", protocol, prompt_ids=ids,
+                                     sampling=sampled_request(prepared["sampling"], seed)))[1]
+
+
 def run_heldout(engine, info, prepared, protocol, log, jitter=None):
     """The held-out prompts (protocol "heldout"): each decodes a sampled reply at the prepared sampling (decode speed
     is sampled decode), repetition r at seed r + 1, on the engine built for the required context, cut to the run's
@@ -491,12 +497,8 @@ def run_heldout(engine, info, prepared, protocol, log, jitter=None):
         if len(ids) + n > info["max_context"]:
             prompts[prompt["id"]] = {"status": "skipped", "reason": f"needs {len(ids) + n} tokens of context"}
             continue
-        samples = []
-        for r in range(int(settings["repetitions"])):
-            # The prompt's own request at its drawn length, sampled at seed r + 1 (protocol requests.overrides.heldout).
-            _, sample, _ = send(engine, case_request(prompt, "heldout", protocol, prompt_ids=ids,
-                                                     sampling=sampled_request(prepared["sampling"], r + 1)))
-            samples.append(sample)
+        samples = [heldout_reply(engine, prompt, ids, prepared, protocol, r + 1)
+                   for r in range(int(settings["repetitions"]))]
         summary = _summary(samples)
         prompts[prompt["id"]] = {"status": "measured", "language": prompt["language"], "kind": prompt["kind"],
                                  "prompt_tokens": len(ids), "output_tokens": n,

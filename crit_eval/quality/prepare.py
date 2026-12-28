@@ -188,6 +188,12 @@ def check_prepared(prepared, protocol, data):
 
 # `model` below is a crit_core.text.ModelText. Templates render in non-thinking mode where they support it.
 
+def thinking_off(model, tools=None):
+    """The template variables every prompt renders with: the ones that turn thinking off in the model's template
+    (ModelText.thinking_off: enable_thinking, or a reasoning_effort of no_think)."""
+    return {"enable_thinking": False, **model.thinking_off(tools=tools)}
+
+
 def paired(messages):
     """The messages with each tool call given an id and each tool result its call's id (api_messages' pairing), the
     arguments as they are: what a server renders from the messages it is sent."""
@@ -207,11 +213,12 @@ def paired(messages):
 
 def prompt_ids(model, messages, tools=None):
     """A generation prompt's token ids (ModelText.encode_chat), its messages paired as a server is sent them."""
-    return model.encode_chat(paired(messages), tools=tools, add_generation_prompt=True, enable_thinking=False)
+    return model.encode_chat(paired(messages), tools=tools, add_generation_prompt=True, **thinking_off(model, tools))
 
 
 def chat_text(model, messages, generation_prompt, tools=None):
-    return model.render(paired(messages), tools=tools, add_generation_prompt=generation_prompt, enable_thinking=False)
+    return model.render(paired(messages), tools=tools, add_generation_prompt=generation_prompt,
+                        **thinking_off(model, tools))
 
 
 def token_ids(model, text):

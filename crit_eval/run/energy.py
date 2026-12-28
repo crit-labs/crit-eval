@@ -21,6 +21,7 @@ import threading
 import time
 
 from ..reports import metrics
+from .clock import now
 
 INTERVAL_SECONDS = 0.05   # between readings: the counter and the power reading move every few tens of ms
 IDLE_SECONDS = 2.0        # the device at rest with the engine loaded, read before the suite's first request
@@ -102,7 +103,7 @@ class Meter:
     it cannot; stop() ends it. A Meter that could not start reads nothing and leaves every figure unmeasured.
     nvml: the NVML object (Nvml.load() when None); interval 0 reads only when asked (read()), for tests."""
 
-    def __init__(self, indices=None, nvml=None, interval=None, idle_seconds=None, clock=time.perf_counter,
+    def __init__(self, indices=None, nvml=None, interval=None, idle_seconds=None, clock=now,
                  sleep=time.sleep, environ=None):
         self.interval = INTERVAL_SECONDS if interval is None else interval
         self.idle_seconds = IDLE_SECONDS if idle_seconds is None else idle_seconds

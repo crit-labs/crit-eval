@@ -8,6 +8,7 @@ from .. import load_json
 from ..quality import fixed
 from ..reports import metrics
 from .adapters import open_engine
+from .clock import now
 
 
 def reference_origin(data, store=fixed.STORE):
@@ -27,6 +28,9 @@ def reference_origin(data, store=fixed.STORE):
     return {**origin, "package": package and {"name": package["name"], "source": package["source"]}}
 
 
+# Why a server's result has no quality: a baseline server is measured for speed alone.
+SPEED_ONLY = ("the server does not score fixed text (POST /v1/crit/score, chat-score-v1), so the result is speed-only; "
+              "docs/README.md#the-scoring-call shows how to add it to your own engine")
 QUALITY_KEYS = ("ppl_ratio_max", "kld_mean_max", "kld_p99_max")
 
 
@@ -286,6 +290,9 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
     # reported, never a gate result (protocol quality.development).
     out = {"top_k": rule["top_k"], "continuation_tokens": rule["continuation_tokens"],
            "evidence": "served" if info.get("served") else "development"}
+    if not callable(getattr(engine, "score", None)) and info.get("served"):
+        log(f"quality: not measured ({SPEED_ONLY})")
+        return {**out, "status": "unsupported", "speed_only": True, "reason": SPEED_ONLY}
     if not callable(getattr(engine, "score", None)):
         log("quality: not measured (the adapter's engine has no score(); served engines score through crit serve's "
             "chat-score-v1)")
@@ -335,7 +342,7 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
                 ids.append(text["id"])
                 labels.setdefault(f"{set_name}/{part}", []).extend(bucket(i) for i in range(len(rows))[pick])
                 places.setdefault(f"{set_name}/{part}", []).extend((text["id"], i) for i in range(len(rows))[pick])
-        judging = time.perf_counter()
+        judging = now()
         for name in (f"{set_name}/prompt", f"{set_name}/served"):
             reference_rows, found, ids = parts.get(name, ([], [], []))
             if not found:
@@ -381,7 +388,7 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
             log(f"quality {name}: KLD mean {row['kld_mean']:.2e}, p99 {row['kld_p99']:.2e}, {ppl}, "
                 f"top-1 {row['top1_agreement']:.3f} over {row['targets']:,} positions"
                 + ("" if not failures else " - " + "; ".join(failures)))
-        judged += time.perf_counter() - judging
+        judged += now() - judging
         stopped = clearly_failed(set_name, sets, thresholds, rule.get("fail_fast"))
         if stopped is not None:
             log(f"quality: {stopped}; the remaining sets are not scored")
@@ -513,6 +520,8 @@ def run_honesty(engine, info, prepared, protocol, log, skipped, extra=(), texts=
     if not callable(getattr(engine, "reply", None)):
         return {"passed": None, "reason": "the engine replies over no chat API", "tolerance": tolerance,
                 "judged_by": judged_by}
+    if not callable(getattr(engine, "score", None)):
+        return {"passed": None, "reason": SPEED_ONLY, "tolerance": tolerance, "judged_by": judged_by}
     as_served = getattr(engine, "as_served", None)
     replies, failures, worst, timing = [], [], 0.0, {"replies": [], "scores": []}
     asked = [(text["id"], text["prompt_ids"], None) for text in prepared["quality"]

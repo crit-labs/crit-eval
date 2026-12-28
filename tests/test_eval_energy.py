@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crit_eval.reports import status  # noqa: E402
 from crit_eval.run import energy, runner  # noqa: E402
+from crit_eval.run.clock import now  # noqa: E402
 from test_eval import MOCK, fixture  # noqa: E402
 
 
@@ -20,7 +20,7 @@ class FakeNvml:
     """NVML's calls on fake GPUs: each draws `watts(t)` at host time t, its counter the integral (a constant draw is
     a straight line); power or counter None where its driver lacks them."""
 
-    def __init__(self, watts=lambda t: 300.0, counter=True, power=True, devices=(0,), clock=time.perf_counter):
+    def __init__(self, watts=lambda t: 300.0, counter=True, power=True, devices=(0,), clock=now):
         self.watts, self.counter, self.power, self.devices, self.clock = watts, counter, power, devices, clock
         self.joules = {}
         self.closed = False

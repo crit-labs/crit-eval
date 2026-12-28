@@ -4,20 +4,26 @@ import base64
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("", "tests"): sys.path.insert(0, str(ROOT / _folder))
-from crit_eval.run import adapters, chat
+from crit_eval.run import adapters, chat, journal, prompt_reuse
+from crit_eval.examples import score_call
 from crit_eval.quality import fixed, prepare, reference
 from crit_eval.limits import headroom
+from crit_eval import cli
+from crit_eval.reports import status
+from crit_eval.reports.compare import compare
 from test_eval import CharacterText, run_full  # noqa: E402
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
@@ -119,6 +125,11 @@ class FakeChat(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/crit/score" and not body:   # Eval asks whether the server has the call
+            return self.send_error(400 if self.server.scores else 404)
+        if body.get("max_tokens") == 1:   # Eval asks whether the server reuses prompts (crit_eval.run.prompt_reuse)
+            self.server.probes.append(body)
+            return self.probed(body["messages"][0]["content"])
         self.server.requests.append(body)
         if self.path == "/v1/crit/score":
             return self.score(body)
@@ -162,6 +173,19 @@ class FakeChat(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
 
+
+    def probed(self, prompt):
+        """One token, after server.prefill_seconds unless the server keeps prompts (server.reuses) and has this one."""
+        kept, self.server.kept = prompt in self.server.kept, self.server.kept | {prompt}
+        if not (kept and self.server.reuses):
+            time.sleep(self.server.prefill_seconds)
+        self.send_response(200)
+        self.end_headers()
+        usage = {"prompt_tokens": len(prompt), "completion_tokens": 1, **self.server.usage}
+        for event in ({"choices": [{"index": 0, "delta": {"content": "t"}, "finish_reason": "length"}]},
+                      {"choices": [], "usage": usage}):
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
 
     def score(self, body):
         """chat-score-v1: every token at -0.1 with the letters after it, as the quality replies report them; with
@@ -243,6 +267,7 @@ class ChatServerTests(unittest.TestCase):
         self.server.one_piece, self.server.stream_error, self.server.telemetry = False, None, None
         self.server.real_usage = False   # True: every reply counts the prompt the server rendered
         self.server.scores, self.server.score_offset, self.server.scored = True, 0.0, []
+        self.server.probes, self.server.kept, self.server.reuses, self.server.prefill_seconds = [], frozenset(), False, 0.0
         self.server.card = {}  # what crit serve adds to a model's card (supported_sampling_parameters, engine_facts)
         self.server.packed = None  # True: scores in the packed format; False: an earlier crit serve refusing it
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -794,10 +819,105 @@ class ChatServerTests(unittest.TestCase):
         result = self.run_eval(("quality",))
         self.assertIn("crit eval reference --model --data", result["quality"]["reason"])
         self.store(shift=0.01)   # scored by another reference: the store's numbers, not its identity, are off
-        self.server.scores = False
+        self.server.scores, self.server.card = False, {"capabilities": ["chat-score-v1"]}   # declared, and not there
         engine, _ = self.engine()
         with self.assertRaisesRegex(RuntimeError, "scores no fixed text"):
             engine.score(self.prompt("tides"), [1], 16)
+
+    def test_a_server_without_the_score_call_is_measured_for_speed_alone_and_says_so(self):
+        self.store()
+        for scores, card in ((False, {}), (True, {"capabilities": ["chat-plain-v1"]})):   # a 404, or a card without it
+            self.server.scores, self.server.card, self.server.requests[:] = scores, card, []
+            with self.subTest(card=card):
+                for stage in ("full", None):   # the server's own template is measured as it renders
+                    result = self.run_eval(("history", "speed", "quality"), stage=stage)
+                    self.assertGreater(result["speed"]["cases"]["chat"]["prompt_tokens"], 0)
+                    self.assertEqual((result["quality"]["status"], result["quality"]["speed_only"]), ("unsupported", True))
+                    self.assertTrue(result["status"]["speed_only"])
+                    self.assertTrue(status.render(result["status"]).startswith("SPEED ONLY: "))
+                    gate = next(g for g in result["status"]["gates"] if g["name"] == "quality")
+                    self.assertEqual(gate["state"], "unmeasured")
+                    self.assertIn("speed-only", gate["detail"])
+                self.assertFalse([r for r in self.server.requests if "prompt_ids" in r or r.get("logprobs")
+                                  and not r.get("stream")])
+        path = self.data / "result.json"
+        self.assertIn("| Scope | speed only (quality unmeasured) |", compare([path]))
+        items = self.precheck()
+        self.assertEqual({items[name]["state"] for name in ("precheck_quality", "precheck_honesty",
+                                                             "precheck_long_honesty")}, {"unverified"})
+        self.assertIn("speed-only", items["precheck_quality"]["detail"])
+
+    def test_a_server_that_reuses_prompts_without_reporting_it_is_refused_before_anything_is_timed(self):
+        self.server.reuses, self.server.prefill_seconds = True, 0.06
+        for stage, fresh in (("full", 2), (None, 1)):   # the request history's first requests, and nothing after
+            self.server.requests.clear()
+            with self.subTest(stage=stage), self.assertRaisesRegex(chat.ServerFault, "--no-enable-prefix-caching"):
+                self.run_eval(("history", "speed"), stage=stage)
+            self.assertEqual(len(self.server.requests), fresh)
+            written = json.loads((self.data / "result.json").read_text())
+            self.assertEqual((written["prompt_reuse"]["status"], written["aborted"]["reason"]), ("reused", "failed"))
+            self.assertNotIn("speed", written)
+        # No two new prompts begin alike, and each is sent twice in a row but the first, which is not counted.
+        sent = [p["messages"][0]["content"] for p in self.server.probes[:7]]
+        self.assertEqual(sent[1::2], sent[2::2])
+        self.assertEqual(len({p[:16] for p in sent}), 4)
+        # The same server with its cache off is measured; one too fast to tell is too, and the result says it was unclear.
+        self.server.reuses = False
+        self.assertEqual(self.run_eval(("speed",))["prompt_reuse"]["status"], "none")
+        self.server.prefill_seconds = 0.0
+        found = {"prompt_tokens": 9, "new_ms": [5.0, 6.0], "repeated_ms": [4.0, 4.5]}
+        rule = json.loads((ROOT / "crit_eval/protocol.json").read_text())["speed"]["prompt_reuse"]
+        self.assertEqual(prompt_reuse.judge(found, rule)["status"], "unclear")
+
+    def test_prompt_reuse_is_asked_only_where_a_figure_depends_on_it_and_the_server_leaves_it_open(self):
+        self.run_eval(("history", "followup"))   # nothing timed
+        for card in ({"capabilities": ["chat-prompt-cache-v1"]}, {"engine_facts": {"prompt_cache": False}}):
+            self.server.card = card
+            self.assertNotIn("prompt_reuse", self.run_eval(("speed",)))
+        self.assertEqual(self.server.probes, [])
+        self.server.card, self.server.usage = {}, {"prompt_tokens_details": {"cached_tokens": 900}}
+        with self.assertRaisesRegex(chat.ServerFault, "turn its prompt cache off"):   # reported: refused as ever
+            self.run_eval(("speed",))
+
+    def test_a_servers_failure_ends_the_command_in_one_message(self):
+        def command(*more):
+            with self.assertRaises(SystemExit) as stopped:
+                cli.main(["run", "--url", self.url, "--model", "unused-model", "--data", str(self.data), "--out",
+                          str(self.data / "result.json"), "--context", "4096", "--only", "speed", *more])
+            return str(stopped.exception)
+        self.server.usage = {"prompt_tokens_details": {"cached_tokens": 900}}
+        with patch.object(cli, "reserve_gib", lambda args: None):
+            self.assertRegex(command(), "^crit eval run: http.* served 900 prompt tokens from its cache: turn its prompt")
+            # The journal raises it again as the same failure.
+            self.assertRegex(command("--resume", str(self.data / "result.journal.jsonl"), "--out",
+                                     str(self.data / "again.json")), "^crit eval run: http.* turn its prompt")
+            self.server.shutdown()
+            self.server.server_close()
+            self.assertRegex(command(), "^crit eval run: http.* gave no answer to /models .*is the server running")
+        self.assertIsInstance(journal._error({"types": ["ServerFault", "RuntimeError"], "message": "x"}), chat.ServerFault)
+
+    def test_the_documented_score_call_answers_what_eval_reads(self):
+        """crit_eval/examples/score_call.py behind the server, over a toy model whose logits follow the last token."""
+        def logits(token):
+            return [float((i * 7 + token) % 11) for i in range(32)]
+        steps = []
+
+        def decode(state, token):
+            steps.append(token)
+            return logits(token)
+        engine, _ = self.engine()
+        with patch.object(engine.server, "post_timed", lambda path, body, timeout: (
+                score_call.score(body, lambda ids: ([logits(t) for t in ids], None), decode),
+                {"seconds": 0.1, "response_bytes": 1, "parse_seconds": 0.0})):
+            rows = engine.score([3, 4, 5], [6, 7], 16)
+            alone = engine.score([3, 4, 5], [6, 7], 16, prompt_rows=False)
+        self.assertEqual((len(rows["prompt"]), len(rows["continuation"]), alone["prompt"]), (2, 2, []))
+        self.assertEqual(alone["continuation"], rows["continuation"])
+        self.assertEqual(steps, [6, 6])   # the first row is the prefill's; one step for the second
+        for row, before, token in zip(rows["prompt"] + rows["continuation"], (3, 4, 5, 6), (4, 5, 6, 7)):
+            norm = math.log(sum(map(math.exp, logits(before))))
+            self.assertAlmostEqual(row["logprob"], logits(before)[token] - norm)
+            self.assertAlmostEqual(row["top"][0][1], max(logits(before)) - norm)
 
     def test_history_and_repeatability_are_judged_in_either_mode(self):
         for mode in ("preserve", "speed"):
@@ -880,8 +1000,8 @@ class ChatServerTests(unittest.TestCase):
             released = []
             with patch.object(reference, "release_device", lambda: released.append(True)):
                 with self.assertRaisesRegex(SystemExit, "not the checkpoint"):
-                    reference.score_data("other", self.data, log=lambda m: None)
-                how = reference.score_data("source", self.data, log=lambda m: None, allowance=False)
+                    reference.score_here("other", self.data, log=lambda m: None)
+                how = reference.score_here("source", self.data, log=lambda m: None, allowance=False)
             # Its device memory goes back after every scoring, refused or not: crit run eval serves an engine host
             # of its own right after it.
             self.assertEqual(released, [True, True])
@@ -891,18 +1011,18 @@ class ChatServerTests(unittest.TestCase):
             # second pass, one that declares none an empty allowance without it.
             with patch.object(Reference, "declared_activations", lambda self: ["nvfp4"]), \
                     patch.object(reference, "store_allowance", lambda *a, **k: "measured"):
-                declared = reference.score_data("source", self.data, log=lambda m: None)
+                declared = reference.score_here("source", self.data, log=lambda m: None)
             self.assertEqual(declared["allowance"], "measured")
-            asked = reference.score_data("source", self.data, log=lambda m: None)
+            asked = reference.score_here("source", self.data, log=lambda m: None)
             self.assertEqual((asked["method"], asked["allowance"]), ("stored", "none"))
-            again = reference.score_data("source", self.data, log=lambda m: None)
+            again = reference.score_here("source", self.data, log=lambda m: None)
             self.assertEqual((again["method"], again["spread"], again["allowance"]), ("stored", "stored", "stored"))
             # The 16-bit baseline by default (protocol quality.baseline): a config this fake cannot read declares no
             # 16-bit dtype, an empty baseline without a pass; the canaries only on request.
             self.assertEqual((how["baseline"], again["baseline"], "canaries" in again), ("none", "stored", False))
-            self.assertNotIn("baseline", reference.score_data("source", self.data, log=lambda m: None, baseline=False))
+            self.assertNotIn("baseline", reference.score_here("source", self.data, log=lambda m: None, baseline=False))
             with patch.object(reference, "store_canaries", lambda *a, **k: "measured"):
-                self.assertEqual(reference.score_data("source", self.data, log=lambda m: None, canaries=True)["canaries"],
+                self.assertEqual(reference.score_here("source", self.data, log=lambda m: None, canaries=True)["canaries"],
                                  "measured")
         from contextlib import nullcontext
         from crit_eval import cli

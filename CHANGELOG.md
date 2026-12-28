@@ -9,6 +9,78 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-29
+
+### Overview
+
+crit-eval 0.10.6 judges a slowdown on unseen prompts fairly. The generality gate now loads the baseline and the candidate
+by turns and fails only a slowdown beyond both the tolerance and the noise between rounds. The old rule failed an engine
+against itself 47 % of the time; the new one does about 3 % of the time, and catches a 20 % slowdown on one prompt 85 %
+of the time instead of 22 %. A certified Eval takes about 9 minutes longer for it, and needs the baseline's package.
+
+Servers that crit did not build are measured more honestly. One that reuses earlier prompts without saying so is refused
+before anything is timed, since its prompt speed would have been its cache's, and one without the scoring call is
+measured for speed alone and marked so, where the run used to crash. Eval times with a clock the system does not steer:
+under WSL2 the steered one ran 3 to 6 % fast for hours, and every speed read low by as much. The reference is scored in
+a process of its own, so Eval holds no device memory beside the engine it measures.
+
+The protocol is crit-eval-v0.10.6, in the 0.10 series: no score moves. crit-eval 0.10.6 ships with crit 0.36.0 and needs
+crit-core and crit-models 0.36.0 or later.
+
+### Added
+
+- Tool calls written as a name and `<arg_key>`/`<arg_value>` pairs (GLM, Hy4.1-flash) are counted. A
+  template that shows them as `<tool_call>{function-name}<arg_key>` was taken for JSON. Reported, not judged.
+- The reference scores Hy4.1-flash from its GGUF (`hy_v4_flash`), with the release's `config.json` beside it. gguf-py need
+  not know an architecture whose rules name every tensor themselves.
+- Before it times a server, Eval checks whether the server reuses earlier prompts without reporting it, as vLLM does by
+  default, and stops if so: the prompt speed would have been the cache's. The result records the check
+  (`prompt_reuse`). The protocol is `crit-eval-v0.10.6`, in the 0.10 series: no score moves.
+- A guide to [setting up a server](docs/README.md#setting-up-the-server) and to adding
+  [the scoring call](docs/README.md#the-scoring-call) to an engine of your own, with an example
+  (`crit_eval/examples/score_call.py`).
+- `crit eval run --baseline-package DIR`: the baseline engine's package, which the generality gate measures. The new part
+  `generality` runs it, alone with `--only generality`.
+
+### Changed
+
+- The generality gate measures the candidate and the baseline by turns, twelve rounds of loads over 24 prompt lengths, and
+  fails a slowdown only where it is beyond the tolerance (5% overall, 10% on one prompt, as before) and beyond the noise
+  between rounds. It compared one 64-token reply a prompt with the baseline's stored one, and failed an engine against
+  itself 47% of the time; now about 3% (simulated from recorded runs of one Qwen3.8-27B engine). A 20% slowdown on one
+  prompt is caught 85% of the time instead of 22%. A certified Eval takes about 9 minutes longer. Without the baseline's
+  package the gate is unmeasured and says why. Results from before keep their verdict, marked as the old rule's. The
+  protocol stays `crit-eval-v0.10.6`, in the 0.10 series: the held-out decode score is measured as before, no score moves.
+- `compare` lists a result's unmeasured gates also where another gate failed.
+- A server without the scoring call is measured for speed alone, and its result says so: `status` starts with
+  `SPEED ONLY`, `compare` marks it, and it may render prompts with its own chat template. With reference scores in the
+  data, the run used to crash at its quality part, and so did `crit eval precheck`. A staged run keeps no time for
+  quality texts it cannot score.
+- A server's failure (a prompt cache left on, another chat template, no streamed usage, no answer) ends `crit eval run`
+  and `crit eval precheck` with one message instead of a traceback.
+
+### Fixed
+
+- Prompts turn thinking off also where the chat template spells it as a `reasoning_effort` of `no_think` (Hy4.1-flash).
+  Such a model thought through every reply, and the 4,096-token retrieval check cut it off before its answer. No other
+  model's prompts change; data prepared for such a model has to be prepared again.
+- Eval keeps right time where the system's clock does not. Under WSL2 the clock Linux steers by time synchronization ran
+  3 to 6 % fast for hours, so every time read long and every speed low by that much. Eval, `crit eval probe` and the
+  energy meter now read the unsteered clock (`crit_eval.run.clock`), and the result records both clocks' rates
+  (`timing.clock`), against the host's clock too where a virtual machine shows it. `crit eval run` and `status` say so
+  when one is off by more than 0.1 %. Results measured before under such a clock stay as they are.
+- A run in quality mode speed judges a model served from a GGUF whose data holds no allowance. It looked for the folder's
+  safetensors to ask whether the checkpoint declares quantized activations, and failed (`crit eval precheck` too).
+- Tool calls are counted for templates that first name the tags on their own ("within <tool_call></tool_call> XML tags",
+  Qwen3). Their format was not recognised, and the validity stood as unmeasured. Reported, not judged.
+- `--resume` serves the request again whose error ended the round. It answered it with the recorded error, so the resumed
+  round stopped at the same place, mended engine or not.
+- Eval no longer holds device memory beside the engine it measures. `score_data` scores the reference, or finds its
+  scores stored, in a process of its own: reading the card's name was enough to open a CUDA context in Eval's process,
+  over 500 MiB on an RTX 5090 for the whole run, and an engine sized to fill the card could run out of memory.
+- The reference scored a long text's later chunks as if each began the text where a looped model's forward returns no
+  cache to resume: such a text now runs whole.
+
 ## [0.10.5] - 2026-12-25
 
 ### Overview

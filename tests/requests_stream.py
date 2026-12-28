@@ -119,6 +119,8 @@ def served_stream():
     server.refuse_logprobs = False
     server.real_usage, server.scores, server.score_offset, server.scored = True, True, 0.0, []
     server.card, server.packed = {}, None
+    # What Eval asks about the server itself (its prompt reuse, its score call) is no request of the round's cases.
+    server.probes, server.kept, server.reuses, server.prefill_seconds = [], frozenset(), False, 0.0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     by_bytes = {chr(i).encode(): i for i in range(1, 0xD800) if i != 0xFFFD}
     try:

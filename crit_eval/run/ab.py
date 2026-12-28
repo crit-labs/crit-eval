@@ -13,17 +13,34 @@ Core's adapter does for a crit package (`--package`, its plugins' kept stores), 
 module-level release(), which `ab` calls once after its last round. Each round records each engine's load time.
 """
 import datetime
-import time
 from pathlib import Path
 
 from .. import EVAL_DIR, load_json, write_json
 from ..reports import metrics
+from . import clock, journal
 from .pin import load_continuations
 from ..quality.prepare import PREPARED, check_prepared
 from .adapters import load_adapter, open_engine
 from .speed import run_speed
 
 KPIS = ("decode_score", "prefill_score", "ttft_score_ms")
+
+
+def order(r, first="a", second="b"):
+    """The order round r (from 0) runs two engines in: by turns, so neither always runs on the warmer device."""
+    return (first, second) if r % 2 == 0 else (second, first)
+
+
+def measured(module, config, model, context_tokens, measure):
+    """An engine opened, measured and closed: (what measure(engine, info) returned, the engine's info, its load
+    seconds)."""
+    started = journal.clock()
+    engine, info = open_engine(module, model, config, speculative=True, context_tokens=context_tokens)
+    loaded = journal.clock() - started
+    try:
+        return measure(engine, info), info, loaded
+    finally:
+        engine.close()
 
 
 def run_ab(adapter_a, config_a, adapter_b, config_b, model, data, out, rounds=2, warmups=None, repetitions=None,
@@ -50,23 +67,18 @@ def run_ab(adapter_a, config_a, adapter_b, config_b, model, data, out, rounds=2,
               "engines": {}}
     try:
         for r in range(rounds):
-            order = ("a", "b") if r % 2 == 0 else ("b", "a")
-            row = {"order": list(order)}
-            for key in order:
+            row = {"order": list(order(r))}
+            for key in row["order"]:
                 module, config = engines[key]
-                started = time.perf_counter()
-                engine, info = open_engine(module, model, config, speculative=True, context_tokens=context_tokens)
-                loaded = time.perf_counter() - started
-                try:
-                    speed = run_speed(engine, info, prepared, protocol, warmups, repetitions,
-                                      lambda message, k=key: log(f"round {r + 1} {k}: {message}"), continuations)
-                finally:
-                    engine.close()
+                started = clock.now()
+                speed, info, loaded = measured(module, config, model, context_tokens, lambda engine, info, k=key: run_speed(
+                    engine, info, prepared, protocol, warmups, repetitions,
+                    lambda message: log(f"round {r + 1} {k}: {message}"), continuations))
                 result["engines"].setdefault(key, {"name": info["name"], "configuration": info["configuration"]})
                 row[key] = {kpi: speed.get(kpi) for kpi in KPIS} | {"complete": speed["complete"],
                                                                     "decode_text": speed["decode_text"],
                                                                     "load_seconds": loaded,
-                                                                    "seconds": time.perf_counter() - started}
+                                                                    "seconds": clock.now() - started}
             result["rounds"].append(row)
     finally:
         release(module for module, _ in engines.values())

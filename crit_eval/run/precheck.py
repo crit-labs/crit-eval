@@ -25,7 +25,7 @@ from .adapters import load_adapter, open_engine
 from .chat import Server
 from .forks import ForkJudge
 from .history import compare_history, history_cases, history_outputs
-from .quality_checks import run_honesty
+from .quality_checks import SPEED_ONLY, run_honesty
 from .requests import case_request, curve_case, send
 
 # The lower-context comparison's samples of each case at each context (after one warm-up request), and the spread past
@@ -65,6 +65,8 @@ def long_reply_item(engine, info, prepared, protocol, settings, required, exactn
         return _item("precheck_long_honesty", "unverified", f"no room for the curve's prompt at {point:,}"), None
     if not callable(getattr(engine, "reply", None)):
         return _item("precheck_long_honesty", "unverified", "the engine replies over no chat API"), None
+    if not callable(getattr(engine, "score", None)):
+        return _item("precheck_long_honesty", "unverified", SPEED_ONLY), None
     # The curve point's own request with log-probabilities (protocol requests.overrides.precheck).
     request = case_request(case, "precheck", protocol, logprobs=protocol["quality"]["top_k"])
     prompt = request["prompt_ids"]
@@ -90,7 +92,7 @@ def quality_item(engine, info, prepared, protocol, data, mode, budget, log, mode
     from .quality_checks import (baseline_budgets, quality_thresholds, run_quality, stored_allowance,
                                  stored_qualification, stored_spread)
     if not callable(getattr(engine, "score", None)):
-        return _item("precheck_quality", "unverified", "the engine scores no text")
+        return _item("precheck_quality", "unverified", SPEED_ONLY if info.get("served") else "the engine scores no text")
     identity = scores_identity(prepared, protocol["quality"]["top_k"])
     reference = fixed.load(data, identity)
     if reference is None:

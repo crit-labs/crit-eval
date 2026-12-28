@@ -246,6 +246,36 @@ class JournalTests(unittest.TestCase):
         self.assertIsNone(written.diverged)
         self.assertEqual(written.counts["replayed_calls"], 5)
 
+    def test_the_request_whose_error_ended_a_round_is_served_again_on_resume(self):
+        class Full(Engine):
+            broken = True
+
+            def score(self, prompt, continuation, top_k):
+                if prompt == [10, 11] and Full.broken:
+                    raise RuntimeError("no place left")
+                return super().score(prompt, continuation, top_k)
+
+        def full(context):
+            engine = Full()
+            return engine, engine.info()
+
+        def measure(path, resume=None):
+            with journal.Journal(path, IDENTITY, resume=resume, log=lambda m: None) as written:
+                engine, _ = written.open(full, {})
+                scores = []
+                for prompt, n in REQUESTS:
+                    engine.generate(prompt, n, lambda tokens: None)
+                    scores.append(engine.score(prompt, [1], 5))
+            return scores, written
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "no place left"):
+                measure(Path(folder) / "a.journal.jsonl")
+            Full.broken = False   # the engine was mended
+            scores, written = measure(Path(folder) / "b.journal.jsonl", resume=Path(folder) / "a.journal.jsonl")
+        self.assertEqual(len(scores), len(REQUESTS))
+        self.assertIsNone(written.diverged)
+        self.assertEqual((written.counts["replayed_calls"], written.counts["live_calls"]), (5, 3))
+
     def test_a_served_engine_the_journal_answers_keeps_the_deadline_it_observed(self):
         with tempfile.TemporaryDirectory() as folder:
             first, observed = measure_served(Path(folder) / "a.journal.jsonl")

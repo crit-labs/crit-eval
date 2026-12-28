@@ -73,6 +73,9 @@ class Text:
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=False):
         return "".join(f"<u>{m['content']}</u>" for m in messages) + ("<a>" if add_generation_prompt else "")
 
+    def thinking_off(self, tools=None):
+        return {}
+
     def encode_chat(self, messages, tools=None, add_generation_prompt=True, enable_thinking=False):
         return self.encode(self.render(messages, tools, add_generation_prompt))
 

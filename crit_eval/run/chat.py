@@ -18,7 +18,8 @@ the model's id by its bytes, so the same tokens can be scored again after exactl
 its usage must count the prompt ids the model's chat template renders.
 
 The server must stream usage (stream_options.include_usage) and prefill every timed request: a reply whose usage
-reports cached prompt tokens fails, since a prompt cache would make prefill and time to first token meaningless.
+reports cached prompt tokens fails, since a prompt cache would make prefill and time to first token meaningless, and
+one that reuses prompts without reporting it is found out before anything is timed (crit_eval.run.prompt_reuse).
 Requests judged on their text alone (retrieval) may be served from a prompt cache (prompt_cache), and their
 cached tokens are recorded. A key for
 the server goes in the CRIT_SERVER_KEY environment variable.
@@ -30,19 +31,21 @@ import array
 import base64
 from contextlib import contextmanager
 import gc
+import http.client
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 
 from .. import EVAL_DIR, load_json
+from . import clock
 from .deadline import Hung, RequestDeadline
 from .outcomes import validate_completion
-from ..quality.prepare import GREEDY_REQUEST, prepared_template, token_ids, with_document
+from ..quality.prepare import GREEDY_REQUEST, prepared_template, thinking_off, token_ids, with_document
 
 # The engine facts crit serve publishes for crit-eval (crit_core.serving.ENGINE_FACTS), and the capability that lets a
 # request decode plainly. prompt_cache false: the engine keeps no prompt cache (protocol followup).
@@ -56,8 +59,15 @@ PROMPT_CACHE_CAPABILITY = "chat-prompt-cache-v1"
 IMAGES_CAPABILITY = "chat-images-v1"
 # A server that declares it renders a request with the request's own chat_template (a Jinja source), not its own.
 REQUEST_TEMPLATE_CAPABILITY = "chat-request-template-v1"
+# A server that declares it scores fixed text (POST /v1/crit/score), which quality is measured by.
+SCORE_CAPABILITY = "chat-score-v1"
 # The prompt tokens an image is allowed for in a request's deadline before the server has counted any.
 IMAGE_TOKENS = 4096
+
+
+class ServerFault(RuntimeError, ValueError):
+    """The server cannot be measured as it is set up or answers: the message says what is wrong and what to change, and
+    the command line shows it alone. A ValueError too, as crit's own command line reports a run's plain failures."""
 
 
 class Server:
@@ -101,9 +111,25 @@ class Server:
             raise urllib.error.HTTPError(error.url, error.code, f"{error.msg}: {said}", error.headers,
                                          io.BytesIO(raw)) from None
 
+    @contextmanager
+    def _answering(self, timeout, path):
+        """A request to `path`: past its timeout Hung, and a server that is not there, hangs up or answers no JSON a
+        ServerFault. An HTTP error stays one, for the callers that read its code."""
+        try:
+            with _bounded(timeout, path):
+                yield
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as error:
+            reason = getattr(error, "reason", None) or error
+            raise ServerFault(f"{self.url} gave no answer to {path} ({type(reason).__name__}: {reason}): is the server "
+                              "running?") from error
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ServerFault(f"{self.url} answered {path} with no JSON ({error})") from error
+
     def get(self, path, timeout):
         request = urllib.request.Request(self.url + path, headers=self.headers)
-        with _bounded(timeout, path), self._open(request, timeout) as response:
+        with self._answering(timeout, path), self._open(request, timeout) as response:
             return json.load(response)
 
     def health(self, timeout):
@@ -111,7 +137,7 @@ class Server:
         the API URL without a trailing /v1."""
         root = self.url[:-len("/v1")] if self.url.endswith("/v1") else self.url
         request = urllib.request.Request(root + "/health", headers=self.headers)
-        with _bounded(timeout, "/health"), self._open(request, timeout) as response:
+        with self._answering(timeout, "/health"), self._open(request, timeout) as response:
             return json.load(response)
 
     def post(self, path, body, timeout):
@@ -120,30 +146,30 @@ class Server:
     def post_timed(self, path, body, timeout):
         """(the response, {"seconds": until it was read, "response_bytes", "parse_seconds"})."""
         request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(), headers=self.headers)
-        started = time.monotonic()
-        with _bounded(timeout, path), self._open(request, timeout) as response:
+        started = clock.now()
+        with self._answering(timeout, path), self._open(request, timeout) as response:
             raw = response.read()
-        read = time.monotonic()
-        value = json.loads(raw)
-        return value, {"seconds": read - started, "response_bytes": len(raw), "parse_seconds": time.monotonic() - read}
+            read = clock.now()
+            value = json.loads(raw)
+        return value, {"seconds": read - started, "response_bytes": len(raw), "parse_seconds": clock.now() - read}
 
     def events(self, path, body, timeout):
         """The streamed events of a request; `timeout` bounds the wait for each. Lines without data, such as the
         keep-alive comments crit serve sends while the engine is quiet, are no answer."""
         request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(), headers=self.headers)
-        with _bounded(timeout, path), self._open(request, timeout) as response:
-            waiting = time.monotonic()
+        with self._answering(timeout, path), self._open(request, timeout) as response:
+            waiting = clock.now()
             for line in response:
                 line = line.strip()
                 if not line.startswith(b"data:"):
-                    if time.monotonic() - waiting > timeout:
+                    if clock.now() - waiting > timeout:
                         raise TimeoutError
                     continue
                 data = line[5:].strip()
                 if data == b"[DONE]":
                     return
                 yield json.loads(data)
-                waiting = time.monotonic()
+                waiting = clock.now()
 
     def create_eval_engine(self, context):
         return ChatEngine(self, context)
@@ -200,7 +226,7 @@ def prefilled(server, usage):
     """Fail a reply whose usage reports prompt tokens served from a cache."""
     cached = cached_tokens(usage)
     if cached:
-        raise RuntimeError(f"{server.url} served {cached} prompt tokens from its cache: turn its prompt cache off")
+        raise ServerFault(f"{server.url} served {cached} prompt tokens from its cache: turn its prompt cache off")
 
 
 def rendered(url, served, prepared):
@@ -298,9 +324,26 @@ class ChatEngine:
         self.by_bytes = None  # ids_by_bytes, built for the first quality reply
         self.named = None     # the ids by_bytes names, for the first scored list read as served
         self.packed = None   # whether the score call answers in the packed format (None: not asked yet)
+        # Without the score call the engine has no score(), and its results are speed-only.
+        self.scores = self._scores(card.get("capabilities"))
+        if self.scores:
+            self.score = self._score
         # With quality measured (crit_eval.run.runner), every prompt sent as its frozen messages must render to the ids
         # prepare froze, as the honesty check requires: a server on another template fails at its first request.
         self.exact_prompts = False
+
+    def _scores(self, capabilities):
+        """Whether the server scores fixed text: as its card's capabilities say; a server whose card lists none is asked
+        with an empty request, which one without the call answers 404 (or 405, 501) and one with it refuses otherwise."""
+        if isinstance(capabilities, list):
+            return SCORE_CAPABILITY in capabilities
+        try:
+            self.server.post("/crit/score", {}, self.deadline.seconds(0))
+        except urllib.error.HTTPError as error:
+            return error.code not in (404, 405, 501)
+        except ServerFault:
+            pass   # it has the path and fails on an empty request: its first real one says how
+        return True
 
     def applied(self, sampling):
         """The fields of `sampling` the server applies (all of them for a server that lists none); temperature
@@ -327,7 +370,9 @@ class ChatEngine:
     def info(self):
         return {"name": self.model, "configuration": {"url": self.server.url, "model": self.model},
                 "max_context": self.max_context, **self.facts, "speculative": bool(self.facts.get("speculative")),
-                "plain": self.plain, "served": True}
+                "plain": self.plain, "served": True, "scores": self.scores,
+                # Whether the server may reuse prompts without Eval knowing (crit_eval.run.prompt_reuse).
+                "reuse_unknown": not self.switches_cache and self.facts.get("prompt_cache") is not False}
 
     def messages(self, prompt):
         """The messages and tools a prompt renders from: a speed or held-out prompt's own, or a frame's with the
@@ -348,8 +393,41 @@ class ChatEngine:
             yield from self.server.events("/chat/completions", body, timeout)
         except urllib.error.HTTPError as error:
             if logprobs and error.code == 400:
-                raise RuntimeError(f"{self.server.url} refused log-probabilities: {error.msg}") from None
+                raise ServerFault(f"{self.server.url} refused log-probabilities: {error.msg}") from None
             raise
+
+    def probe_prompt_reuse(self, prompt_tokens, pairs, seconds):
+        """New prompts and each one's repeat, timed to the end of a one-token reply (crit_eval.run.prompt_reuse):
+        {"prompt_tokens": as the server counts them, "new_ms", "repeated_ms"}. Every prompt is about prompt_tokens long
+        (less in a small context) and begins with text of its own, so no two share a beginning; the rest is alike, so an
+        engine's other caches (experts) are as warm for a new prompt as for a repeat. One more prompt is sent first and
+        not counted. No further pair is begun after `seconds`."""
+        text = max(("\n".join(m["content"] for m in messages if isinstance(m.get("content"), str))
+                    for messages, _ in self.server.prompts.values()), key=len)
+        tokens = token_ids(self.text, text)[:max(16, min(prompt_tokens, self.max_context - 256))]
+        text = self.text.tokenizer.decode(tokens)
+
+        def prompt():
+            return f"{secrets.token_hex(16)}\n{text}"
+
+        def ask(content):
+            body = {"model": self.model, "messages": [{"role": "user", "content": content}], "max_tokens": 1,
+                    "stream": True, "stream_options": {"include_usage": True}, **self.template(),
+                    **self.applied(GREEDY_REQUEST)}
+            usage, started = {}, clock.now()
+            for event in self._events(body, None, self.deadline.seconds(len(tokens), 1)):
+                usage = event.get("usage") or usage
+            took = (clock.now() - started) * 1000
+            prefilled(self.server, usage)
+            return took, usage.get("prompt_tokens")
+        ask(prompt())
+        new, repeated, counted, started = [], [], None, clock.now()
+        while len(new) < pairs and (not new or clock.now() - started < seconds):
+            content = prompt()
+            took, counted = ask(content)
+            new.append(took)
+            repeated.append(ask(content)[0])
+        return {"prompt_tokens": counted or len(tokens), "new_ms": new, "repeated_ms": repeated}
 
     def generate(self, prompt, max_new_tokens, on_tokens, prompt_cache=False, sampling=None, logprobs=None,
                  plain=False, thinking_tokens=None):
@@ -372,15 +450,15 @@ class ChatEngine:
             body["thinking_budget_tokens"] = int(thinking_tokens)
         pieces, usage, finish, telemetry, entries, calls = [], None, None, None, [], {}
         answer, reasoned = [], False
-        started = time.monotonic()
+        started = clock.now()
         first = last = None
         for event in self._events(body, logprobs, self.deadline.seconds(len(prompt), max_new_tokens)):
             telemetry = event.get("crit_telemetry") or telemetry
             if event.get("error"):
                 # A server that fails mid-stream sends its error as an event; say so instead of "no usage".
                 error = event["error"]
-                raise RuntimeError(f"{self.server.url} streamed an error: "
-                                   f"{error.get('message') if isinstance(error, dict) else error}")
+                raise ServerFault(f"{self.server.url} streamed an error: "
+                                  f"{error.get('message') if isinstance(error, dict) else error}")
             usage = event.get("usage") or usage
             for choice in event.get("choices") or []:
                 finish = choice.get("finish_reason") or finish
@@ -396,18 +474,18 @@ class ChatEngine:
                 answer.append(answer_text(delta))
                 piece = reply_text(delta)
                 if piece:
-                    last = time.monotonic()
+                    last = clock.now()
                     first = first or last
                     pieces.append(piece)
                     on_tokens(token_ids(self.text, piece))
         if not usage or not usage.get("completion_tokens"):
-            raise RuntimeError(f"{self.server.url} streamed no usage: it must support stream_options.include_usage")
+            raise ServerFault(f"{self.server.url} streamed no usage: it must support stream_options.include_usage")
         if not prompt_cache:
             prefilled(self.server, usage)
         if self.exact_prompts and tuple(prompt) in self.server.prompts and usage.get("prompt_tokens") != len(prompt):
-            raise RuntimeError(rendered(self.server.url, usage.get("prompt_tokens"), len(prompt)))
+            raise ServerFault(rendered(self.server.url, usage.get("prompt_tokens"), len(prompt)))
         if not pieces:
-            raise RuntimeError(f"{self.server.url} streamed no reply text")
+            raise ServerFault(f"{self.server.url} streamed no reply text")
         self.deadline.observe(usage["prompt_tokens"], first - started, usage["completion_tokens"], last - first)
         # crit serve reports output tokens per target pass after prefill when the engine counts its rounds.
         per_round = (telemetry or {}).get("tokens_per_round")
@@ -464,12 +542,12 @@ class ChatEngine:
         if tuple(prompt) in self.server.prompts:
             return prompt
         rendered_ids = list(self.text.encode_chat(messages, tools=tools, add_generation_prompt=True,
-                                                  enable_thinking=False))
+                                                  **thinking_off(self.text, tools)))
         if usage.get("prompt_tokens") == len(rendered_ids):
             return rendered_ids
         if usage.get("prompt_tokens") == len(prompt):
             return prompt
-        raise RuntimeError(rendered(self.server.url, usage.get("prompt_tokens"), len(rendered_ids)))
+        raise ServerFault(rendered(self.server.url, usage.get("prompt_tokens"), len(rendered_ids)))
 
     def _generate_images(self, messages, max_new_tokens, on_tokens):
         """A greedy reply to chat messages whose content holds images (protocol images), on a server that declares
@@ -487,8 +565,8 @@ class ChatEngine:
         for event in self._events(body, None, self.deadline.seconds(expected, max_new_tokens)):
             if event.get("error"):
                 error = event["error"]
-                raise RuntimeError(f"{self.server.url} streamed an error: "
-                                   f"{error.get('message') if isinstance(error, dict) else error}")
+                raise ServerFault(f"{self.server.url} streamed an error: "
+                                  f"{error.get('message') if isinstance(error, dict) else error}")
             usage = event.get("usage") or usage
             for choice in event.get("choices") or []:
                 finish = choice.get("finish_reason") or finish
@@ -497,10 +575,10 @@ class ChatEngine:
                     pieces.append(piece)
                     on_tokens(token_ids(self.text, piece))
         if not usage or not usage.get("completion_tokens"):
-            raise RuntimeError(f"{self.server.url} streamed no usage: it must support stream_options.include_usage")
+            raise ServerFault(f"{self.server.url} streamed no usage: it must support stream_options.include_usage")
         prefilled(self.server, usage)
         if not pieces:
-            raise RuntimeError(f"{self.server.url} streamed no reply text")
+            raise ServerFault(f"{self.server.url} streamed no reply text")
         return {"tokens": token_ids(self.text, "".join(pieces)), "rounds": None,
                 "served": {"prompt_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"],
                            "finish_reason": finish, "cached_tokens": cached_tokens(usage)}}
@@ -532,12 +610,12 @@ class ChatEngine:
         self.deadline.observe(len(prompt), timing["seconds"])
         usage = response.get("usage") or {}
         if usage.get("prompt_tokens") != len(prompt):
-            raise RuntimeError(rendered(url, usage.get("prompt_tokens"), len(prompt)))
+            raise ServerFault(rendered(url, usage.get("prompt_tokens"), len(prompt)))
         prefilled(self.server, usage)
         choice = (response.get("choices") or [{}])[0]
         entries, finish = (choice.get("logprobs") or {}).get("content"), choice.get("finish_reason")
         if not entries:
-            raise RuntimeError(f"{url} returned no logprobs: it must support logprobs and top_logprobs")
+            raise ServerFault(f"{url} returned no logprobs: it must support logprobs and top_logprobs")
         passes = canvas_passes(response.get("crit_telemetry"))
         return {**self._reply_rows(entries, finish, top_k, usage), "timing": timing,
                 **({"passes": passes} if passes else {})}
@@ -554,16 +632,16 @@ class ChatEngine:
         for position, entry in enumerate(entries):
             data = entry.get("bytes")
             if data is None:
-                raise RuntimeError(f"{url} reports no bytes for reply token {position} ({entry.get('token')!r}): "
-                                   "crit-eval maps each reply token to the model's ids by its bytes")
+                raise ServerFault(f"{url} reports no bytes for reply token {position} ({entry.get('token')!r}): "
+                                  "crit-eval maps each reply token to the model's ids by its bytes")
             if not data and position == len(entries) - 1 and finish == "stop":
                 break  # the end token, which a server may report as no text
             token = self.by_bytes.get(bytes(data))
             if token is None:
-                raise RuntimeError(f"{url} reports reply token {position} as {bytes(data)!r}, which is no token of the model")
+                raise ServerFault(f"{url} reports reply token {position} as {bytes(data)!r}, which is no token of the model")
             alternatives = entry.get("top_logprobs") or []
             if len(alternatives) < top_k:
-                raise RuntimeError(f"{url} returned {len(alternatives)} top_logprobs for reply token {position}, not {top_k}")
+                raise ServerFault(f"{url} returned {len(alternatives)} top_logprobs for reply token {position}, not {top_k}")
             row = {}
             for alternative in alternatives:
                 other = self.by_bytes.get(bytes(alternative.get("bytes") or b""))
@@ -573,7 +651,7 @@ class ChatEngine:
             logprobs.append(float(entry["logprob"]))
             top.append([[other, value] for other, value in row.items()])
         if not tokens:
-            raise RuntimeError(f"{url} returned an empty reply")
+            raise ServerFault(f"{url} returned an empty reply")
         return {"tokens": tokens, "logprobs": logprobs, "top": top, "finish_reason": finish,
                 "prompt_tokens": usage["prompt_tokens"]}
 
@@ -587,7 +665,7 @@ class ChatEngine:
             self.named = frozenset(self.by_bytes.values())
         return {token: value for token, value in top if token in self.named}
 
-    def score(self, prompt, continuation, top_k, prompt_rows=True):
+    def _score(self, prompt, continuation, top_k, prompt_rows=True):
         """Fixed text scored through the engine's serving paths (crit serve's chat-score-v1, POST /v1/crit/score):
         {"prompt": rows for prompt[1:] from its prefill, "continuation": rows for each continuation token from its
         decode forced to the continuation (none with prompt_rows false), "timing"}, rows {"logprob",
@@ -602,18 +680,18 @@ class ChatEngine:
             detail = exc.read().decode("utf-8", "replace")[:500]
             if exc.code == 400 and self.packed is None and '"param": "format"' in detail:
                 self.packed = False   # an earlier crit serve: JSON rows
-                return self.score(prompt, continuation, top_k, prompt_rows)
+                return self._score(prompt, continuation, top_k, prompt_rows)
             if exc.code == 404:
-                raise RuntimeError(f"{self.server.url} scores no fixed text: serve the engine with crit serve and a "
-                                   "package declaring chat-score-v1") from exc
-            raise RuntimeError(f"{self.server.url} failed to score fixed text ({exc.code}): {detail}") from exc
+                raise ServerFault(f"{self.server.url} scores no fixed text: its card declares chat-score-v1, "
+                                  "and POST /crit/score is not there") from exc
+            raise ServerFault(f"{self.server.url} failed to score fixed text ({exc.code}): {detail}") from exc
         self.deadline.observe(len(prompt) + len(continuation), timing["seconds"])
-        converted = time.monotonic()
+        converted = clock.now()
         self.packed = value.get("format") == "packed"
         with paused_collector():
             rows = self._score_rows(value, list(prompt)[1:] if prompt_rows else [], list(continuation), top_k)
         engine = value.get("crit_telemetry") or {}
-        rows["timing"] = {**timing, "parse_seconds": timing["parse_seconds"] + time.monotonic() - converted,
+        rows["timing"] = {**timing, "parse_seconds": timing["parse_seconds"] + clock.now() - converted,
                           "engine_prefill_ms": engine.get("prefill_ms"), "engine_decode_ms": engine.get("decode_ms")}
         return rows
 
@@ -627,20 +705,20 @@ class ChatEngine:
                 try:
                     found_tokens, logprobs, tops, values, k = unpacked(found)
                 except (KeyError, TypeError, ValueError) as exc:
-                    raise RuntimeError(f"{self.server.url} returned malformed packed {part} rows: {exc}") from exc
+                    raise ServerFault(f"{self.server.url} returned malformed packed {part} rows: {exc}") from exc
                 if found_tokens != tokens:
-                    raise RuntimeError(f"{self.server.url} scored other {part} tokens than it was sent")
+                    raise ServerFault(f"{self.server.url} scored other {part} tokens than it was sent")
                 if k != top_k:
-                    raise RuntimeError(f"{self.server.url} returned other than {top_k} alternatives per {part} token")
+                    raise ServerFault(f"{self.server.url} returned other than {top_k} alternatives per {part} token")
                 # The rows straight from the arrays' Python numbers, each row's pairs a slice of one list of them.
                 pairs = list(map(list, zip(tops, values)))
                 rows[part] = [{"logprob": logprob, "top": pairs[i * k:(i + 1) * k]}
                               for i, logprob in enumerate(logprobs)]
                 continue
             if not isinstance(found, list) or [row[0] for row in found] != tokens:
-                raise RuntimeError(f"{self.server.url} scored other {part} tokens than it was sent")
+                raise ServerFault(f"{self.server.url} scored other {part} tokens than it was sent")
             if any(len(row[2]) != top_k for row in found):
-                raise RuntimeError(f"{self.server.url} returned other than {top_k} alternatives per {part} token")
+                raise ServerFault(f"{self.server.url} returned other than {top_k} alternatives per {part} token")
             rows[part] = [{"logprob": float(row[1]), "top": [[int(t), float(v)] for t, v in row[2]]} for row in found]
         return rows
 
@@ -705,7 +783,7 @@ class ChatEngine:
         def client(index, prompts):
             start.wait()
             if offsets:
-                time.sleep(max(0.0, epoch[0] + offsets[index] - time.perf_counter()))
+                clock.sleep_until(epoch[0] + offsets[index])
             for position, prompt in enumerate(prompts):
                 try:
                     length = (max_new_tokens[index][position] if isinstance(max_new_tokens, (list, tuple))
@@ -720,11 +798,11 @@ class ChatEngine:
                    for c, prompts in enumerate(clients)]
         for thread in threads:
             thread.start()
-        epoch[0] = time.perf_counter()
+        epoch[0] = clock.now()
         start.set()
         for thread in threads:
             thread.join()
-        seconds = time.perf_counter() - epoch[0]
+        seconds = clock.now() - epoch[0]
         if failures:
             raise failures[0]
         rows.sort(key=lambda row: (row["client"], row["index"]))
@@ -740,7 +818,7 @@ class ChatEngine:
         request = urllib.request.Request(self.server.url + "/chat/completions", data=json.dumps(body).encode(),
                                          headers=self.server.headers)
         lines, pieces, usage, first, last, telemetry = [], [], {}, None, None, {}
-        started = time.perf_counter() - epoch
+        started = clock.now() - epoch
         try:
             with _bounded(timeout, "/chat/completions"), self.server.opener.open(request, timeout=timeout) as response:
                 status = response.status
@@ -755,7 +833,7 @@ class ChatEngine:
                     for choice in event.get("choices") or []:
                         piece = reply_text(choice.get("delta") or {})
                         if piece:
-                            last = time.perf_counter() - epoch
+                            last = clock.now() - epoch
                             first = last if first is None else first
                             pieces.append(piece)
         except urllib.error.HTTPError as error:
@@ -764,12 +842,12 @@ class ChatEngine:
             raise
         except (OSError, ValueError) as error:
             # The connection failed or a frame did not parse: the request failed, the level goes on.
-            finished = time.perf_counter() - epoch
+            finished = clock.now() - epoch
             return {"prompt_tokens": len(prompt), "started": started, "first": first, "last": last,
                     "finished": finished, "completion_tokens": None, "finish_reason": None, "cached_tokens": 0,
                     "errors": [f"Transport failed: {type(error).__name__}: {error}"[:500]],
                     "tokens": token_ids(self.text, "".join(pieces))}
-        finished = time.perf_counter() - epoch
+        finished = clock.now() - epoch
         outcome = validate_completion(status, lines)
         errors = list(outcome.errors)
         if cached_tokens(usage):

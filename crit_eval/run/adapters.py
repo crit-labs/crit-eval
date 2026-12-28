@@ -52,6 +52,21 @@ def load_adapter(path):
     return module
 
 
+def core_adapter():
+    """Core's eval-v1 adapter file (crit_core/eval_adapter.py), the one adapter of every crit engine package."""
+    import crit_core.eval_adapter
+    return crit_core.eval_adapter.__file__
+
+
+def package_adapter(package):
+    """A crit engine package's adapter and configuration: Core's adapter with the package named (it reads the package's
+    own configuration.json under them)."""
+    folder = Path(package).expanduser().resolve()
+    if not (folder / "plugins").is_dir() or not (folder / "configuration.json").is_file():
+        raise SystemExit(f"{folder} is no crit engine package: it holds plugins/ and configuration.json")
+    return core_adapter(), {"package": str(folder)}
+
+
 def open_engine(module, model, config, speculative, context_tokens=None, exact_prompts=False):
     """context_tokens: the context (prompt plus output) the engine is built for, when one is required. exact_prompts:
     an engine behind a server must render every frozen prompt to its prepared ids from the first request on, as the
@@ -62,7 +77,8 @@ def open_engine(module, model, config, speculative, context_tokens=None, exact_p
 
     def opener(context):
         engine = module.create_eval_engine(context)
-        if exact_prompts and hasattr(engine, "exact_prompts"):
+        # Only the honesty check needs it: a server without the score call is measured as it renders.
+        if exact_prompts and hasattr(engine, "exact_prompts") and callable(getattr(engine, "score", None)):
             engine.exact_prompts = True
         info = engine.info()
         for key in ("name", "configuration", "max_context"):
