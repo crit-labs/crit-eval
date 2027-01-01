@@ -17,7 +17,8 @@ their offsets, seconds, result and what a served engine's request deadline obser
 raised, raised again on replay); each of these three carries the clock readings taken since the line before it
 (`clock`), `load` (an engine the round opened only for its live requests), `diverged` (where
 replay stopped early), `end` (the round's outcome). Replayed lines carry `replayed: true`, so each journal is
-complete on its own and a resumed round can be resumed again."""
+complete on its own and a resumed round can be resumed again. A score taken from an earlier round of the same engine
+(crit_eval.run.carry) is a call line with `carried`, the round that measured it."""
 import datetime
 import hashlib
 import json
@@ -33,8 +34,9 @@ SUFFIX = ".journal.jsonl"
 METHODS = ("generate", "generate_plain", "generate_sampled", "replay", "score", "reply", "capacity", "cohort",
            "arrivals", "generate_images", "probe_prompt_reuse", "loads", "device_free_bytes", "telemetry")
 # Engine attributes Eval reads besides its requests, kept with the engine's open line so a replayed engine answers
-# them without loading: the sampling fields it applies (sampled requests ask them before every sampled part).
-ATTRIBUTES = ("sampling_fields",)
+# them without loading: the sampling fields it applies (sampled requests ask them before every sampled part), and whether
+# it ends reasoning at a budget (the retrieval requests ask it).
+ATTRIBUTES = ("sampling_fields", "thinking_budget")
 # Info keys an engine opened for its live requests must answer as the journaled one did.
 SAME_INFO = ("name", "max_context", "speculative", "served")   # a served engine's configuration names its port
 
@@ -60,6 +62,12 @@ def path_for(out):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def inputs_digest(method, args, kwargs):
+    """What a request is, as its call line keeps it: its method and every argument but the callbacks."""
+    return digest([method, [[a for a in args if not callable(a)],
+                            {k: v for k, v in kwargs.items() if not callable(v)}]])
 
 
 def _plain(value):
@@ -114,10 +122,13 @@ def differences(identity, other):
 class Journal:
     """with Journal(path, identity, resume=EARLIER_JOURNAL): the round's journal while the block runs. identity: what
     makes two rounds the same measurement (protocol, data, engine package, configuration, requirements); a resumed
-    journal's must equal it."""
+    journal's must equal it. scores: what the round's scores depend on (carry.identity), kept for a later round to carry
+    them by; carry: the scores this one carries (carry.Carried)."""
 
-    def __init__(self, path, identity, resume=None, log=print):
+    def __init__(self, path, identity, resume=None, log=print, scores=None, carry=None):
         self.path, self.identity, self.log = Path(path), dict(identity), log
+        self.carry = carry
+        self.carry_confirmed = False   # whether this round's engine gave a score of `carry` again, bit for bit
         self.offset = 0.0       # how far the live clock runs ahead of this process's clock (after a replay)
         self.last = now()
         self.reads = []         # clock readings since the last line, written with the next open, mark or call
@@ -128,7 +139,7 @@ class Journal:
         self.resumed = None
         self.diverged = None
         self.counts = {"replayed_calls": 0, "replayed_seconds": 0.0, "replayed_opens": 0, "live_calls": 0,
-                       "live_opens": 0, "unrecorded_calls": 0}
+                       "live_opens": 0, "unrecorded_calls": 0, "carried_calls": 0}
         self.replays = 0         # requests answered so far (HostLoad reads it: a replayed interval has no load)
         self.ended = None
         if resume is not None:
@@ -147,7 +158,8 @@ class Journal:
         # A new round at this path replaces its journal, as it replaces the result beside it.
         self.handle = open(self.path, "w", encoding="utf-8")
         self._write({"event": "round", "journal": JOURNAL, "identity": self.identity,
-                     "identity_sha256": digest(self.identity), "started_at": _now(), "resumes": self.resumed})
+                     "identity_sha256": digest(self.identity), "started_at": _now(), "resumes": self.resumed,
+                     **({"scores": scores} if scores else {}), **({"carries": carry.record()} if carry else {})})
         if self.resumed:
             log(f"journal: resuming {self.resumed['path']} ({self.resumed['outcome']}): "
                 f"{self.resumed['replayable']} of its {self.resumed['lines']} lines can be answered from it")
@@ -272,8 +284,7 @@ class Journal:
         """One request on a journaled engine: answered from the resumed journal when it is the request it holds next,
         else served by the engine and recorded."""
         callbacks = [value for value in (*args, *kwargs.values()) if callable(value)]
-        inputs = [[a for a in args if not callable(a)], {k: v for k, v in kwargs.items() if not callable(v)}]
-        inputs_sha = digest([method, inputs])
+        inputs_sha = inputs_digest(method, args, kwargs)
         row = self._peek("call", lambda r: r["engine_key"] == engine.key and r["method"] == method
                          and r["inputs_sha256"] == inputs_sha)
         if row is not None:
@@ -291,9 +302,18 @@ class Journal:
                 # the stages' rates read from now on, learns this request too, as it learned those before the load.
                 _observe(engine.real, [row])
             self._write({**row, "engine": engine.index, "replayed": True})
+            self._confirm(engine, row, live=False)
             if row.get("error"):
                 raise _error(row["error"])
-            return row["result"]
+            return _answer(row)
+        kept = self._carried(engine, method, inputs_sha) if self.carry_confirmed else None
+        if kept is not None:
+            self.counts["carried_calls"] += 1
+            line = {"event": "call", "engine": engine.index, "engine_key": engine.key, "method": method,
+                    "inputs_sha256": inputs_sha, "prompt_tokens": len(args[0]), "deliveries": [], "seconds": 0.0,
+                    "result": kept["result"], "carried": kept["from"]}
+            self._record(line)
+            return _answer(line)
         real = engine.load()
         deliveries = []
         started = now()
@@ -332,7 +352,25 @@ class Journal:
             self.counts["unrecorded_calls"] += 1
         self.counts["live_calls"] += 1
         self._record(line)
+        self._confirm(engine, line, live=True)
         return result
+
+    def _carried(self, engine, method, inputs_sha):
+        """The score the round may carry for this request, or None."""
+        return self.carry.rows.get(inputs_sha) if self.carry and engine.index == 0 and method == "score" else None
+
+    def _confirm(self, engine, line, live):
+        """The round's engine scores the first text it could carry itself: only where that is the earlier round's score,
+        bit for bit, are the others carried. The key names what is known to move a score; this
+        asks the engine."""
+        kept = self._carried(engine, line["method"], line["inputs_sha256"])
+        if kept is None or line.get("carried"):
+            return
+        if _scores(line.get("result")) != _scores(kept["result"]):
+            self.carry = None
+            self.log("carry: the engine scores a text otherwise than the earlier round did, so every text is scored")
+        elif live:
+            self.carry_confirmed = True
 
     def summary(self, portable=str):
         """What the result records of the journal (result journal): its paths relative to the journal's folder when
@@ -403,6 +441,8 @@ class JournaledEngine:
         if name in self.attributes and self.real is None:
             value = self.attributes[name]
             return set(value) if isinstance(value, list) else value
+        if name in ATTRIBUTES and self.real is None:   # the journaled engine had none
+            raise AttributeError(name)
         return getattr(self.load(), name)
 
     def _deadline(self):
@@ -425,6 +465,18 @@ class JournaledEngine:
             setattr(self.load(), name, value)
 
 
+def _scores(result):
+    """A score call's result without its times."""
+    return {name: value for name, value in (result or {}).items() if name != "timing"}
+
+
+def _answer(row):
+    """A call line's result as Eval reads it: a carried one says where it came from, and took this round no time."""
+    if not row.get("carried"):
+        return row["result"]
+    return {**{key: value for key, value in row["result"].items() if key != "timing"}, "carried": row["carried"]}
+
+
 def _attribute(value):
     """An ATTRIBUTES value as the journal keeps it: a set as its sorted list."""
     return sorted(value) if isinstance(value, (set, frozenset)) else _plain(value)
@@ -437,8 +489,8 @@ def _observe(engine, rows):
     if deadline is None or not hasattr(deadline, "observe"):
         return
     for row in rows:
-        if row.get("error"):
-            continue    # a request that raised observed nothing
+        if row.get("error") or row.get("carried"):
+            continue    # a request that raised, or that no engine served in this round, observed nothing
         if "observed" in row:
             deadline.prefills.extend(tuple(pair) for pair in row["observed"]["prefills"])
             deadline.decodes.extend(tuple(pair) for pair in row["observed"]["decodes"])
@@ -457,7 +509,8 @@ def describe(path):
     replayed and live with their seconds, where replay stopped early and how it ended."""
     lines = read(path)
     head, rows = lines[0], lines[1:]
-    calls = [r for r in rows if r["event"] == "call"]
+    carried = sum(r["event"] == "call" and bool(r.get("carried")) for r in rows)
+    calls = [r for r in rows if r["event"] == "call" and not r.get("carried")]
     replayed = [r for r in calls if r.get("replayed")]
     parts = [r["part"] for r in rows if r["event"] == "mark"]
     end = next((r for r in reversed(rows) if r["event"] == "end"), None)
@@ -475,7 +528,8 @@ def describe(path):
                f"{sum(r['seconds'] for r in replayed):.0f} s; {len(calls) - len(replayed)} live, "
                f"{sum(r['seconds'] for r in calls if not r.get('replayed')):.0f} s)"
                + (f"; {sum(not r.get('recorded', True) for r in calls)} not recordable"
-                  if any(not r.get("recorded", True) for r in calls) else ""))
+                  if any(not r.get("recorded", True) for r in calls) else "")
+               + (f"; {carried} scores carried from an earlier round" if carried else ""))
     diverged = next((r for r in rows if r["event"] == "diverged"), None)
     if diverged:
         out.append(f"replay stopped early after {diverged['replayed_calls']} requests: expected "

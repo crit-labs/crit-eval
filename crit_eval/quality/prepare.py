@@ -270,34 +270,71 @@ def with_document(messages, document):
 
 
 class FrameOverflow(ValueError):
-    """A speed case's prompt cannot be built at its length for the model: its fixed conversation renders past its
-    prompt budget under the model's chat template (no room for its document), or the model's tokenizer writes the
-    conversation and its document in so few tokens that the whole document does not fill the budget. The case is not
-    measurable for that model (prepare records it in speed_unmeasurable)."""
+    """A speed case's prompt cannot be built at its length for the model, fitted either: its conversation renders past
+    its prompt budget under the model's chat template without the file reads it can spare (spared), or all the text there
+    is to fill it (document_text) is too few of the tokenizer's tokens. The case is not measurable for that model
+    (prepare records it in speed_unmeasurable)."""
 
 
 CUT_SLACK = 8   # how many tokens into a long-context document its window may start to render to the prompt's length
 
 
+MORE = "long_document.txt"   # what a document too short for its case under a model's tokenizer goes on with
+
+
+def spared(case):
+    """(the case without one of its file reads, the file) for a model whose template renders it past its length: the last
+    turn that reads a suite file (the tool call and its result) which the case's last message does not name; (None,
+    None) without one."""
+    messages = case["messages"]
+    asked = messages[-1].get("content") or ""
+    for at in range(len(messages) - 1, 0, -1):
+        name = Path(messages[at].get("content_file") or "").name.removesuffix(".txt")
+        if name and name not in asked and len(messages[at - 1].get("tool_calls") or ()) == 1:
+            return {**case, "messages": messages[:at - 1] + messages[at + 1:]}, name
+    return None, None
+
+
 def speed_prompt(model, case):
-    """A speed case's prompt as (token ids, messages, tools): the messages and tools hold the text the ids render
-    from, a long-context document cut to fit."""
+    """A speed case's prompt as (token ids, messages, tools): fitted_prompt's without how it was fitted."""
+    return fitted_prompt(model, case)[:3]
+
+
+def fitted_prompt(model, case):
+    """A speed case's prompt as (token ids, messages, tools, fitted): the messages and tools hold the text the ids render
+    from, a long-context document cut to fit. Where the model's template renders the conversation past the case's length,
+    file reads it can spare are left out (spared), as few as fit; where its tokenizer writes the document in too few
+    tokens, the document goes on with MORE. fitted says so ({"left_out": [files], "continued": MORE}), {} for the case as
+    the suite holds it."""
     if "document" not in case:
         messages, tools = speed_messages(case)
-        return prompt_ids(model, messages, tools), messages, tools
+        return prompt_ids(model, messages, tools), messages, tools, {}
     # Exact-length long-context prompt: template head + document tokens cut to fit + template tail.
     # The document goes where an inline message content holds {document}.
-    messages, tools = speed_messages(case, SENTINEL)
-    head_ids, tail_ids = document_frame(model, messages, tools)
+    left_out, fitted = [], {}
+    while True:
+        messages, tools = speed_messages(case, SENTINEL)
+        head_ids, tail_ids = document_frame(model, messages, tools)
+        need = case["prompt_tokens"] - len(head_ids) - len(tail_ids)
+        if need > 0:
+            break
+        shorter, name = spared(case)
+        if shorter is None:
+            raise FrameOverflow(f"{case['id']}: its conversation renders to {len(head_ids) + len(tail_ids):,} tokens under "
+                                f"this model's chat template, past the case's {case['prompt_tokens']:,}-token prompt"
+                                + (f", without its reads of {', '.join(left_out)} too" if left_out else ""))
+        case = shorter
+        left_out.append(name)
+    if left_out:
+        fitted["left_out"] = left_out
     document = (SUITE_DIR / case["document"]).read_text(encoding="utf-8")
-    need = case["prompt_tokens"] - len(head_ids) - len(tail_ids)
     document_ids = piece_ids(model, document)
-    if need <= 0:
-        raise FrameOverflow(f"{case['id']}: its conversation renders to {len(head_ids) + len(tail_ids):,} tokens under "
-                            f"this model's chat template, past the case's {case['prompt_tokens']:,}-token prompt")
-    if len(document_ids) < need:   # a tokenizer that writes the conversation in fewer tokens leaves more to fill
-        raise FrameOverflow(f"{case['id']}: its document is {len(document_ids):,} tokens under this model's tokenizer, "
-                            f"short of the {need:,} its conversation leaves of the case's "
+    if len(document_ids) < need and case["document"] != MORE:   # the conversation in fewer tokens leaves more to fill
+        document_ids = piece_ids(model, document + "\n\n" + (SUITE_DIR / MORE).read_text(encoding="utf-8"))
+        fitted["continued"] = MORE
+    if len(document_ids) < need:
+        raise FrameOverflow(f"{case['id']}: the text that fills it is {len(document_ids):,} tokens under this model's "
+                            f"tokenizer, short of the {need:,} its conversation leaves of the case's "
                             f"{case['prompt_tokens']:,}-token prompt")
     # The prompt is what a server renders from the messages: the cut's last token may merge with the template's text
     # after it (Glimmer's tokenizer writes ",\n" as one token), so head + cut + tail is not that render, and no cut
@@ -307,7 +344,7 @@ def speed_prompt(model, case):
         cut = with_document(messages, model.tokenizer.decode(document_ids[start:start + need]))
         ids = token_ids(model, chat_text(model, cut, True, tools))
         if len(ids) == case["prompt_tokens"]:
-            return ids, cut, tools
+            return ids, cut, tools, fitted
     raise ValueError(f"{case['id']}: no window of {need} tokens within the first {CUT_SLACK} of its document renders "
                      f"to its {case['prompt_tokens']:,}-token prompt under this model's chat template")
 
@@ -353,9 +390,9 @@ def api_messages(messages):
 
 
 def speed_entry(model, case, output_tokens):
-    ids, messages, tools = speed_prompt(model, case)
+    ids, messages, tools, fitted = fitted_prompt(model, case)
     return {"id": case["id"], "kind": case["kind"], "prompt_ids": ids, "messages": api_messages(messages),
-            "tools": tools, "output_tokens": output_tokens}
+            "tools": tools, "output_tokens": output_tokens, **({"fitted": fitted} if fitted else {})}
 
 
 def filler_ids(model, long):

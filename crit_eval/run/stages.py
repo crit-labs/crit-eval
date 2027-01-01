@@ -57,16 +57,18 @@ def with_speed(prepared, cases):
     return {**prepared, "speed": list(cases)}
 
 
-def quality_rows(prepared, protocol, info, sets):
+def quality_rows(prepared, protocol, info, sets, carried=()):
     """The quality part's requests for `sets` (quality_checks.run_quality): each text the engine holds scored, and the
-    honesty check's reply and its rescore for the texts of its sets."""
+    honesty check's reply and its rescore for the texts of its sets. carried: the texts whose scores the round takes from
+    an earlier one (crit_eval.run.carry), which cost it no request."""
     honesty = protocol["quality"]["honesty"]
     rows, reply = [], int(honesty["reply_tokens"])
     for t in with_quality(prepared, sets)["quality"]:
         if len(t["prompt_ids"]) + len(t["continuation_ids"]) > info["max_context"]:
             continue
-        rows.append((len(t["prompt_ids"]), len(t["continuation_ids"]),
-                     len(t["prompt_ids"]) + len(t["continuation_ids"]) - 1, False))
+        if t.get("id") not in carried:
+            rows.append((len(t["prompt_ids"]), len(t["continuation_ids"]),
+                         len(t["prompt_ids"]) + len(t["continuation_ids"]) - 1, False))
         if t["set"] in honesty["sets"]:
             rows += [(len(t["prompt_ids"]), reply, 0, False), (len(t["prompt_ids"]), reply, reply, False)]
     return rows
@@ -82,20 +84,20 @@ def staged_settings(settings, rule, certify):
 
 
 def stage_requests(prepared, protocol, required, info, settings, sampled=True, speculative_match=True, heldout=True,
-                   lower=True, certify=False):
+                   lower=True, certify=False, carried=()):
     """{stage: {timing part: [(prompt tokens, output tokens, scored rows, one token per pass)]}}: the requests each
     stage adds over the one before it, and under "certify" the request at the requirement. settings: the staged
     context settings (staged_settings). sampled, speculative_match, heldout and lower: whether those parts run on this engine
     (an engine without sampling has no sampled suite, a served one no lower context, a run leaving out the heldout
     part no held-out prompts). The held-out prompts are stage 1's, so every candidate's first Eval measures them; the
-    lower context's requests are a certified run's (under "certify"), after stage 3."""
+    lower context's requests are a certified run's (under "certify"), after stage 3. carried: quality_rows'."""
     rule = protocol["stages"]
     held = held_cases(prepared, info)
     each = [(len(c["prompt_ids"]), c["output_tokens"], 0, False) for c in held]
     out = {1: {}, 2: {}, 3: {}, "certify": {}}
 
     def quality(sets):
-        return quality_rows(prepared, protocol, info, sets)
+        return quality_rows(prepared, protocol, info, sets, carried)
 
     short = int(rule["short_quality_tokens"])
     history = [(len(c["prompt_ids"]), c["output_tokens"], 0, False) for c in shortest_case(prepared, info)]

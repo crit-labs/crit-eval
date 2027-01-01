@@ -39,9 +39,9 @@ result says what is unmeasured.
 | `bytes_per_pass` | The weight bytes one target pass reads (no gathered embeddings), plus the recurrent state | The decode's pass floor ([limits](MEASUREMENTS.md#limits)); without it, the stored model's |
 | `host_bytes_per_pass` | `{"link": ..., "cpu": ...}`: of those, the bytes copied over the host link and the bytes the CPU computes from host memory | The same floor; without it an engine whose weights exceed the device's memory is priced by the model's [memory tiers](MEASUREMENTS.md#memory-tiers) |
 | `kv_bytes_per_token` | The device bytes one more token of context takes in the engine's caches, at the precision it stores them, every cache counted, a draft layer's too | The decode, long-context and first-token floors and the memory fit (`context.fit`); without it they leave the KV out and say it is missing |
-| `draft_width`, `draft_bytes_per_step`, `draft_ms` | The most tokens drafted a round, the bytes a draft step reads, and its time | The projections over draft widths and the decode ceiling |
+| `draft_width`, `draft_bytes_per_step`, `drafts_per_pass`, `draft_ms` | The most tokens drafted a round, the bytes a draft step (one pass of the drafter) reads, the drafts it yields (1 by default; a block drafter's whole block) and its time | The projections over draft widths and the decode ceiling |
 | `wider_draft` | `{"width": W, "config": overrides}`, opening the engine with a draft width W wider than its own | The drafts accepted per round beyond its width: the run opens it once more after its own engine |
-| `prompt_activations` | The activation format of the quantized matrices' prompt GEMMs, `bf16`, `fp16_acc`, `fp8` or `stored`: one for every quantized format, one per stored format (`{"nvfp4": "fp16_acc", "fp8": "fp8"}`), or shares of a format's FLOPs (`{"nvfp4": {"fp16_acc": 0.93, "bf16": 0.07}}`) | With the quality gate, the reachable prefill ceiling |
+| `prompt_activations` | The activation format of the quantized matrices' prompt GEMMs, `bf16`, `fp16_acc`, `fp8`, `stored` or `pair` (each activation row the sum of two in the stored format): one for every quantized format, one per stored format (`{"nvfp4": "fp16_acc", "fp8": "fp8"}`), or shares of a format's FLOPs (`{"nvfp4": {"fp16_acc": 0.93, "bf16": 0.07}}`) | With the quality gate, the reachable prefill ceiling |
 | `exact_variants` | Configuration overrides that each switch one matrix group or arithmetic choice back to exact: `{"nvfp4 prompt GEMMs exact": {"prompt_fp4": false}}`, or `{name: {"config": overrides, "description": text}}` | `crit eval run --attribute-drift` |
 | `exactness` | `{"asked": {...}, ...}`, the levels its decode and prompt rows keep; an engine built from crit's plugins states it | The `exactness` gate and what the honesty check asks ([exactness setting](MEASUREMENTS.md#exactness-setting)) |
 | `prompt_cache` | `false` when the engine keeps no prompt cache; leave it out when it has one | The follow-up turns are then not sent (protocol `followup`) |
@@ -89,7 +89,9 @@ over its `configuration.json`.
 Core's adapter generates greedily with stops disabled, offers `replay`, `generate_sampled` with log-probabilities,
 `score` (for `--only quality` in process) and, when the engine drafts, `generate_plain`, returns each generation's
 `prefill_ms` and `first_token_ms`, and reports the engine's facts (`plugins`, `draft_width`, `bytes_per_pass`,
-`prompt_activations`, `exact_variants`, `wider_draft` and the rest).
+`prompt_activations`, `exact_variants`, `wider_draft` and the rest). Where the package or the chat template names the
+markers around reasoning, the adapter says `thinking_budget` and its `generate` takes `thinking_tokens`: the reasoning
+ends there as `crit serve` ends it, and the result's `answer_tokens` are the reply without it, which retrieval judges.
 
 An engine behind an OpenAI-compatible server needs no adapter:
 [`crit eval run --url`](README.md#engines-behind-a-server) measures it through the server, quality

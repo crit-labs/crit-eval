@@ -51,8 +51,8 @@ class MockEngine:
                 "draft_width": self.config["draft_tokens"], "bytes_per_pass": self.config.get("bytes_per_pass"),
                 "draft_bytes_per_step": self.config.get("draft_bytes_per_step"),
                 "kv_bytes_per_token": self.config.get("kv_bytes_per_token"),
-                # Optional: the activation format of each quantized matrix group's prompt GEMMs (bf16, fp16_acc, fp8 or
-                # stored, or shares of them per stored format), which with quality names the reachable prefill ceiling.
+                # Optional: the activation format of each quantized matrix group's prompt GEMMs (bf16, fp16_acc, fp8,
+                # stored or pair, or shares of them per stored format), which with quality names the reachable prefill ceiling.
                 "prompt_activations": self.config.get("prompt_activations"),
                 # Optional: configuration overrides that each switch one matrix group or arithmetic choice back to
                 # exact, for crit eval run --attribute-drift ({name: overrides} or {name: {"config", "description"}}).

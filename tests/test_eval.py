@@ -134,6 +134,29 @@ class MetricTests(unittest.TestCase):
         self.assertEqual((metrics.log2_bucket(31, 32), metrics.log2_bucket(32, 32), metrics.log2_bucket(255, 32)),
                          ("1-31", "32-63", "128-255"))
 
+    def test_a_token_without_probability_scores_a_perplexity_no_budget_admits(self):
+        # A head over a part of the vocabulary gives the other tokens FP32's lowest value: exp of the mean overflowed.
+        lp = softmax_logprobs([3.0, 1.0, 0.5, 0.0])
+        reference = [{"logprob": lp[1], "top_ids": [7, 8, 9], "top_logprobs": lp[:3]}] * 200
+        for lowest in (-3.4e38, -1000.0 * 200, float("-inf")):
+            engine = [{"logprob": lowest if i == 5 else lp[1], "top": [[7, lp[0]], [8, lp[1]], [9, lp[2]]]}
+                      for i in range(200)]
+            row = metrics.text_quality(reference, engine)
+            self.assertTrue(math.isfinite(row["ppl_ratio"]))
+            self.assertGreater(metrics.budget_used(row, {"ppl_ratio_max": 1.4}), 1e6)
+            self.assertGreater(metrics.budget_spread(reference, engine, {"ppl_ratio_max": 1.4})["budget_used"]["p95"], 1)
+
+    def test_a_worst_figure_is_shown_with_its_own_sets_limit(self):
+        row = {"kld_mean": 0.1, "kld_p99": 1.0, "ppl_ratio": 1.0, "top1_agreement": 0.9}
+        mode = {"kld_mean_max": 0.4, "kld_p99_max": 4.0, "ppl_ratio_max": 1.4}
+        quality = {"status": "scored", "passed": True, "thresholds": mode, "sets": {
+            "chat/prompt": {**row, "kld_p99": 5.0, "limits": {"kld_mean_max": 0.5, "kld_p99_max": 6.2}},
+            "chat/decode": {**row, "kld_mean": 0.2, "limits": mode}}}
+        ppl, kld = status._quality_kpis(quality, mode)
+        self.assertEqual(kld["limits"], {"mean": 0.4, "p99": 6.2})
+        self.assertEqual((kld["worst_mean_set"], kld["worst_p99_set"]), ("chat/decode", "chat/prompt"))
+        self.assertEqual(ppl["limit"], 1.4)
+
     def test_speed_sample_counts_decode_after_the_first_token(self):
         sample = metrics.speed_sample(100, 11, 0.0, 0.5, 1.5, 4)
         self.assertAlmostEqual(sample["decode_tps"], 10.0)
@@ -188,6 +211,10 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(width, 2)
         self.assertAlmostEqual(score, 140.625)
         self.assertEqual(headroom.best_width([curve], 10.0, 1.0)[0], 4)
+        # A drafter that fills a block of 4 in one pass: every width costs one 3 ms step, so the widest wins.
+        width, score = headroom.best_width([curve], 10.0, 3.0, per_pass=4)
+        self.assertEqual(width, 4)
+        self.assertAlmostEqual(score, 2.75 / 13 * 1000)
         thresholds = {}
         samples = [{"warmup": False, "accepted": [0, 1, 2, 4]}]
         speed = {"decode_score": 100.0, "cases": {"code": {"status": "measured", "tokens_per_round": 2.75,
@@ -591,6 +618,7 @@ PROTOCOLS = {
     "crit-eval-v0.10.3": "28c48429130b5431a88f66cc7742ed67a24e3b31f02068ee26e7904bbd4221f9",  # release 0.10.3: relaxed is the default setting
     "crit-eval-v0.10.5": "081c6dc7124b93a580b30805231aa52de73a20228b97f4d0e3c2d1d0df29bccc",  # release 0.10.5: models that write canvases
     "crit-eval-v0.10.6": "8c3466edfecfe71831b674ba6ba192b94f4be654b4e324c28d793d13605c5382",  # release 0.10.6: a server that reuses prompts unreported is refused; the generality gate measures the baseline beside the candidate
+    "crit-eval-v0.10.7": "31fff078b92171a1ccfb24c456d8b85dc78c23d3bc9d77a07b414728e8c9a47d",  # release 0.10.7: agent-long fitted to the models whose template or tokenizer kept it out
 }
 
 
@@ -1038,6 +1066,22 @@ class GapTests(unittest.TestCase):
         # Draft floor 0.25 ms: three steps 0.5 -> 0.25 ms take 0.75 ms off each 20 ms round.
         self.assertAlmostEqual(gaps["draft steps at their bandwidth floor"]["projected_gain"], 20 / 19.25 - 1)
 
+    def test_a_block_drafters_round_is_charged_its_passes(self):
+        info = {"draft_width": 3, "drafts_per_pass": 3, "bytes_per_pass": 10e9, "draft_bytes_per_step": 1e9}
+        speed = self.speed()
+        for case in speed["cases"].values():
+            # 20 ms rounds: an 18.5 ms verify pass and one 1.5 ms draft pass that yields all three drafts.
+            case["samples"] = [{"warmup": False, "rounds": 10, "verify_ms": 185.0, "draft_ms": 15.0, "accepted": [1] * 10}]
+        room = headroom.summarize(info, speed, 16.0, 1000, THRESHOLDS)
+        self.assertEqual(room["drafts_per_pass"], 3)
+        self.assertAlmostEqual(room["cases"]["short"]["draft_step_ms"], 1.5)
+        gaps = {gap["name"]: gap for gap in room["gaps"]}
+        self.assertAlmostEqual(gaps["draft steps at their bandwidth floor"]["projected_gain"], 20 / 19.5 - 1)
+        # Two drafts a round at a 10 ms pass and one 1 ms draft pass, not three.
+        self.assertAlmostEqual(room["projection"]["speed_of_light_score"], 2 * 1000 / 11)
+        self.assertNotIn("drafts_per_pass", headroom.summarize({**info, "drafts_per_pass": None}, speed, 16.0, 1000,
+                                                               THRESHOLDS))
+
     def test_a_kernel_trace_splits_rounds_into_the_verify_pass_and_draft_steps(self):
         info = {"draft_width": 3, "bytes_per_pass": 10e9, "draft_bytes_per_step": 0.25e9, "speculative": True}
         room = headroom.summarize(info, self.speed(), 16.0, 1000, THRESHOLDS)
@@ -1141,6 +1185,8 @@ class ActivationCeilingTests(unittest.TestCase):
         # FP4 weights with FP8 activations take the better of kind::f8f6f4 and a widening to FP8.
         self.assertEqual(ceiling.matmul_rate({"fp8": 400.0, "fp4_fp8": 300.0}, "nvfp4", "fp8"), (400.0, "fp8"))
         self.assertEqual(ceiling.matmul_rate({"fp8": 400.0}, "nvfp4", "fp16_acc"), (None, ("fp16_acc",)))
+        # A row as the sum of two in the stored format multiplies every weight twice.
+        self.assertEqual(ceiling.matmul_rate({"nvfp4": 800.0}, "nvfp4", "pair"), (400.0, "nvfp4"))
         floor, missing = ceiling.prefill_floor_ms(self.CEILING, self.RATES, 1000,
                                                   {"fp8": {"fp8": 1.0}, "nvfp4": {"fp16_acc": 0.75, "bf16": 0.25}})
         self.assertEqual(missing, [])
@@ -1156,9 +1202,10 @@ class ActivationCeilingTests(unittest.TestCase):
         found = headroom.activation_ceilings(self.result({"nvfp4": "fp16_acc", "fp8": "fp8"}, passed=True), rates, sources,
                                              ["long"], [baseline])
         modes = found["modes"]
-        self.assertEqual(list(modes), ["bf16", "fp16_acc", "fp8", "stored"])
+        self.assertEqual(list(modes), ["bf16", "fp16_acc", "fp8", "stored", "pair"])
         # 10,000 tokens x (1e9 / rate(fp8) + 1e9 / rate(nvfp4)).
-        for name, fp8, nvfp4 in (("bf16", 100, 100), ("fp16_acc", 200, 200), ("fp8", 400, 400), ("stored", 400, 800)):
+        for name, fp8, nvfp4 in (("bf16", 100, 100), ("fp16_acc", 200, 200), ("fp8", 400, 400), ("stored", 400, 800),
+                                 ("pair", 200, 400)):
             ms = 10000 * 1e9 * (1 / (fp8 * 1e12) + 1 / (nvfp4 * 1e12)) * 1000
             self.assertAlmostEqual(modes[name]["ceiling_score"], 10000 / ms * 1000)
         self.assertEqual(modes["stored"]["rates"]["nvfp4"], {"tflops": 800.0, "rate": "nvfp4", "source": "raw MMA"})
@@ -1191,8 +1238,8 @@ class ActivationCeilingTests(unittest.TestCase):
         mixed = {**self.CEILING, "matmul_flops_per_token": {"nvfp4": 1e9, "fp8": 1e9, "bf16": 1e9}}
         result = {**self.result(), "ceiling": mixed}
         found = headroom.activation_ceilings(result, rates, sources, ["long"])
-        self.assertEqual(list(found["modes"]), ["bf16", "fp16_acc", "fp8", "stored", "bf16+w8", "fp16_acc+w8",
-                                                "fp8+w8", "stored+w8"])
+        self.assertEqual(list(found["modes"]), ["bf16", "fp16_acc", "fp8", "stored", "pair", "bf16+w8",
+                                                "fp16_acc+w8", "fp8+w8", "stored+w8", "pair+w8"])
         self.assertTrue(found["dense"])
         ms = lambda *tflops: 10000 * 1e9 * sum(1 / (t * 1e12) for t in tflops) * 1000  # noqa: E731
         self.assertAlmostEqual(found["modes"]["stored"]["ceiling_score"], 10000 / ms(400, 800, 100) * 1000)
@@ -2548,7 +2595,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(raw["device"]["mma_tflops"], {"fp8": 2.0, "bf16": 0.5})
         # The result records the arithmetic it was priced on, and the ceilings by prompt activation format.
         self.assertEqual(raw["ceiling"]["matmul_flops_per_token"], {"fp8": 1e8})
-        self.assertEqual(list(raw["headroom"]["activations"]["modes"]), ["bf16", "fp16_acc", "fp8", "stored"])
+        self.assertEqual(list(raw["headroom"]["activations"]["modes"]), ["bf16", "fp16_acc", "fp8", "stored", "pair"])
         self.assertTrue(any(m.startswith("prompt_activations from the adapter") for m in raw["headroom"]["missing"]))
         with tempfile.TemporaryDirectory() as directory:
             declared = self.run_mock(directory, {"bandwidth_gbs": 1.0, "tflops": {"fp8": 1.0, "bf16": 1.0}},
@@ -4806,6 +4853,37 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 reference.store_texts(reference.StreamingReference(folder, "cpu"), texts, 4, None, data,
                                       "another sha", log=lambda m: None)
+
+    def test_a_stopped_reference_goes_on_from_its_last_finished_part(self):
+        import torch
+        from crit_eval.quality import fixed, reference
+        torch.manual_seed(5)
+        texts = {name: (torch.randint(2, 128, (length,)).tolist(), long)
+                 for name, length, long in (("a", 60, False), ("b", 50, False), ("c@32768", 40, True))}
+        self.assertEqual(sorted(map(sorted, reference._text_parts({**texts, "a2": texts["a"]}, 2, 512))),
+                         [["a", "a2"], ["b", "c@32768"]])   # texts that begin alike run together
+        name, model = next(self.tiny_models())
+        quiet = {"log": lambda m: None}
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as data, \
+                tempfile.TemporaryDirectory() as whole:
+            model.float().eval().save_pretrained(folder)
+            score, asked = reference.StreamingReference.score_texts, []
+
+            def stopped(self, ids, *args, **kwargs):
+                asked.append(len(ids))
+                if len(asked) == 2:
+                    raise KeyboardInterrupt
+                return score(self, ids, *args, **kwargs)
+            make = lambda: reference.StreamingReference(folder, "cpu")
+            with patch.object(reference.StreamingReference, "score_texts", stopped):
+                with self.assertRaises(KeyboardInterrupt):
+                    reference.store_texts(make(), texts, 4, None, data, "sha", parts=3, **quiet)
+                how = reference.store_texts(make(), texts, 4, None, data, "sha", parts=3, **quiet)
+            self.assertEqual((how["method"], asked), ("scored", [1, 1, 1, 1]))   # the first part once
+            reference.store_texts(make(), texts, 4, None, whole, "sha", **quiet)
+            expected = {"model_sha256": "sha", **fixed.identity(texts, 4, None)}
+            self.assertEqual(fixed.load(data, expected), fixed.load(whole, expected))   # the bits of one pass
+            self.assertEqual([p.name for p in Path(data).iterdir()], [fixed.STORE])   # no parts left behind
 
     def test_a_cache_that_cannot_be_stored_runs_each_text_whole(self):
         import torch

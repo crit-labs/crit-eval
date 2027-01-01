@@ -87,9 +87,13 @@ Time to first token gives prefill, the remaining tokens decode.
 | **Prefill** | The geometric mean of prompt tokens ÷ TTFT over `long-summary` and `agent-long` (`prefill_cases`) |
 | **TTFT** | The geometric mean of TTFT in ms over every case, where short prompts expose fixed costs |
 
-Some models cannot be asked every case: the case's conversation in the model's chat template is longer than the case's
-prompt tokens, or its whole document is too few tokens under the model's tokenizer to fill them (GLM-5.3-Flash writes
-`agent-long` in 13,734 tokens, short of 14,336). Prepare records such a case under `speed_unmeasurable` with the reason
+A long case has the same prompt tokens for every model, so some models need it fitted (`fitted_cases`). Where the
+conversation in the model's chat template is longer than the case's prompt tokens (Inkling-2-Mini writes `agent-long` in
+15,909, past 14,336), the last file reads the closing request does not name are left out. Where the document is too few
+tokens under the model's tokenizer to fill them (GLM-5.3-Flash, 13,734), it goes on with the suite's long document. The
+result's `speed_fitted` says which cases were fitted and how. A case that fits as it is stays as it is.
+
+A model that no fitting helps cannot be asked the case. Prepare records such a case under `speed_unmeasurable` with the reason
 (`unmeasurable_cases`), and the scores aggregate over the cases left. The result is **partial**: `status` says so on its
 first line (`PARTIAL:` and the cases), its status JSON carries `partial`, and results scored over different case sets
 are not compared.
@@ -175,8 +179,9 @@ Reported, not judged ([start.py](../crit_eval/run/start.py)). The result's `star
 `seconds`, timed by Eval (`source` `opened`) or, behind a server, the load as the engine reports it (`source` `served`).
 Where the engine's telemetry accounts for it (crit Core's `load.start`), it also holds `phases` (the load's steps),
 `plugins` (each plugin's import and factory), `built` (new entries in the kernel and plugin caches) and `cold`, true
-when it built anything a later start reopens. `status` marks a warm start past 30 s, the budget crit serve and `crit run
-serve --check` hold one to, and `compare` marks a start 3 s and 20% slower than the first result's.
+when it built anything a later start reopens. `status` marks a warm start past its budget, the one crit
+serve and `crit run serve --check` hold it to: the engine's own (`budget_seconds`, longer where a start reads tens of GiB),
+else 30 s. `compare` marks a start 3 s and 20% slower than the first result's.
 
 ### The clock
 
@@ -366,6 +371,7 @@ its adapter declares them ([Adapter](ADAPTER.md)):
 | `fp16_acc` | FP16 accumulating in FP16 |
 | `fp8` | FP8; FP4 weights times FP8 through `kind::f8f6f4`, or widened to FP8, whichever is faster |
 | `stored` | The stored-format ceiling |
+| `pair` | Each activation row as the sum of two in the stored format: half the stored format's rate |
 
 The quality gate is the evidence. A result whose engine declares its prompt activations shows them passing when every
 prompt path (`SET/prompt`) stays within the budget, and one failing prompt path rules them out; a baseline of the same
@@ -389,8 +395,9 @@ Every case reports `round_ms`, decode time per target pass. What the engine repo
 | `host_bytes_per_pass`: `{"link": bytes copied over the host link, "cpu": bytes the CPU computes from host memory}`, both part of `bytes_per_pass` | The pass floor with those bytes at the probe's link and host memory rates (both together at host memory's read rate) |
 | `expert_reads`, `expert_hits` from `generate()` or crit serve's telemetry, or the expert cache's `reads` and `hits` in `telemetry()` | The hit rate the [memory tiers](#memory-tiers) price misses at |
 | `accepted` per round from `generate()` | Tokens per round at every width up to the measured one, so measure at a generous width |
-| `draft_ms`, else round time beyond one pass ÷ width | The **best draft width at current costs** |
-| `draft_bytes_per_step` | The best width at floor costs and the **speed-of-light decode score**: the geometric mean of tokens per round ÷ (pass floor + width × draft floor) |
+| `draft_ms`, else round time beyond one pass ÷ draft steps | The **best draft width at current costs** |
+| `draft_bytes_per_step` | The best width at floor costs and the **speed-of-light decode score**: the geometric mean of tokens per round ÷ (pass floor + draft steps × draft floor) |
+| `drafts_per_pass` | The draft steps of a round: width ÷ `drafts_per_pass`, rounded up. 1 by default, a step a draft; a block drafter fills its whole block in one |
 
 What an engine does not report comes from the model files. Without `bytes_per_pass` (an engine behind another server)
 the pass reads every weight but draft layers, the routed experts' share (`num_experts_per_tok` of the experts) and the
@@ -660,6 +667,7 @@ prompt p99 is 0.105 under TF32 and 3.26 for a plain BF16 engine, 82% of speed's 
 scores the texts once more through the same code path in the checkpoint's own 16-bit dtype (`--no-baseline` skips it):
 weights decoded as the exact pass decodes them and held in that dtype, with the embeddings, activations, residual
 stream, KV and attention scores in it through the official forward, and the head accumulated and output in FP32.
+What the model class keeps in FP32 beside 16-bit weights (a router, for example) stays in FP32.
 
 The dtype is the config's `dtype`, bfloat16 or float16. A config that declares none, as a GGUF's derived one, takes the
 16-bit float type its stored tensors hold the most elements in, else bfloat16 where it stores quantized tensors. An FP32
@@ -720,6 +728,8 @@ NVFP4). It needs the GPU to itself, so stop the engine first.
 - **Large models:** layers stream onto the GPU one at a time. A fused experts parameter that would take more than half
   the device's free memory in FP32 is never decoded whole: its stored bytes stay on the device and each expert is
   decoded when the modeling code's expert loop reads it.
+- **Stopped runs:** a checkpoint of more than 32 GiB is scored in four parts, each stored when it is done, and the next run
+  goes on after the last finished one.
 - **Long prompts:** the same arithmetic in blocks of 256 query rows, since a mask and score matrix over 32K tokens would
   not fit. Texts whose leading 8,192-token chunks are the same run those once, and the others resume from a copy of the
   cache after them. The scores are the same bytes as when each runs on its own.
@@ -1055,7 +1065,7 @@ ceilings, or with expert misses unmeasured, `expected_missing` says why there is
 
 A drafting engine beats the one-token ceiling, so each level also records its ceiling with the drafts counted
 (`drafted_ceiling`, [batched.py](../crit_eval/limits/batched.py) `drafted_floor`): a round of the engine's draft width
-W, its W draft steps each reading the draft layers' bytes once for every row (`draft_bytes_per_step`, else the
+W, its draft steps (W of them, or W ÷ `drafts_per_pass`) each reading the draft layers' bytes once for every row (`draft_bytes_per_step`, else the
 checkpoint's draft layers), then a verify pass of N rows of W + 1 columns each, every row emitting the tokens per round
 the greedy speed suite measured on the pool's cases. An engine that does not draft gets the one-token ceiling, and one
 that drafts without stating its width gets none (`drafted_missing`).

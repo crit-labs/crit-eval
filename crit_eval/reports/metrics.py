@@ -21,6 +21,12 @@ def geometric_mean(values):
     return math.exp(sum(math.log(v) for v in values) / len(values)) if values else None
 
 
+def perplexity(nll_mean):
+    """exp(nll_mean), held to a finite number: an engine that gives a text's token no probability at all (a head over a
+    part of the vocabulary) has an unbounded mean, and scores a perplexity no budget admits."""
+    return math.exp(min(nll_mean, 700.0))
+
+
 def change(log_ratio):
     """The relative change a log ratio stands for: log(0.9) is -10%."""
     return math.expm1(log_ratio)
@@ -188,7 +194,7 @@ class Summary:
     def perplexity(self):
         if not self.count:
             raise ValueError("no targets")
-        return math.exp(self.nll_sum / self.count)
+        return perplexity(self.nll_sum / self.count)
 
     def kld_mean(self):
         if not self.kld:
@@ -231,8 +237,8 @@ def text_quality(reference_rows, engine_rows):
     ref_nll = [-r["logprob"] for r in reference_rows]
     eng_nll = [-e["logprob"] for e in engine_rows]
     kls = [partial_kl(r["top_ids"], r["top_logprobs"], dict(e["top"])) for r, e in zip(reference_rows, engine_rows)]
-    ref_ppl = math.exp(sum(ref_nll) / len(ref_nll))
-    ppl = math.exp(sum(eng_nll) / len(eng_nll))
+    ref_ppl = perplexity(sum(ref_nll) / len(ref_nll))
+    ppl = perplexity(sum(eng_nll) / len(eng_nll))
     first = [max(e["top"], key=lambda pair: pair[1])[0] if e["top"] else None for e in engine_rows]
     return {
         "targets": len(kls),
@@ -285,7 +291,7 @@ def bootstrap_samples(reference_rows, engine_rows, block=64, draws=200, seed=0):
         picked = [i for b in (rng.randrange(blocks) for _ in range(blocks)) for i in range(b * block, min(n, (b + 1) * block))][:n]
         sample = [kls[i] for i in picked]
         samples.append([sum(sample) / len(sample), percentile(sample, 0.99),
-                        math.exp(sum(drift[i] for i in picked) / len(picked))])
+                        perplexity(sum(drift[i] for i in picked) / len(picked))])
     return samples
 
 

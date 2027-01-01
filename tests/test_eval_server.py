@@ -868,6 +868,10 @@ class ChatServerTests(unittest.TestCase):
         found = {"prompt_tokens": 9, "new_ms": [5.0, 6.0], "repeated_ms": [4.0, 4.5]}
         rule = json.loads((ROOT / "crit_eval/protocol.json").read_text())["speed"]["prompt_reuse"]
         self.assertEqual(prompt_reuse.judge(found, rule)["status"], "unclear")
+        # Within clear_ms a few ms of scatter look like a cache: never refused for it. From there on a cache is.
+        for new, repeated, judged in ((18.0, 7.0, "unclear"), (21.0, 7.0, "reused"), (21.0, 16.0, "none")):
+            found = {"prompt_tokens": 9, "new_ms": [new] * 3, "repeated_ms": [repeated] * 3}
+            self.assertEqual(prompt_reuse.judge(found, rule)["status"], judged)
 
     def test_prompt_reuse_is_asked_only_where_a_figure_depends_on_it_and_the_server_leaves_it_open(self):
         self.run_eval(("history", "followup"))   # nothing timed

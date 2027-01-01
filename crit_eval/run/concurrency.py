@@ -357,7 +357,7 @@ def pool_tokens_per_round(result, prompts):
     return metrics.geometric_mean(found) if found else None
 
 
-def drafted_levels(found, terms, bandwidth_gbs, tflops, host, width, tokens_per_round, draft_bytes):
+def drafted_levels(found, terms, bandwidth_gbs, tflops, host, width, tokens_per_round, draft_bytes, per_pass=1):
     """Each level's ceiling with its drafts counted (drafted_floor), in place on `found`'s levels as "drafted_ceiling"
     with its fraction ("fraction_of_drafted"), priced as each level's own ceiling is: at its own hit rate where its
     requests report one. The limit of the concurrency goal (crit_eval.reports.status): the one-token ceiling stays the
@@ -366,7 +366,7 @@ def drafted_levels(found, terms, bandwidth_gbs, tflops, host, width, tokens_per_
         rate = level.get("expert_hit_rate")
         priced = ({**host, "hit_rate": rate, "hit_rate_source": "level requests"} if host and rate is not None else host)
         floor, missing = drafted_floor(terms, int(clients), found["mean_context"], bandwidth_gbs, tflops, priced,
-                                       width, tokens_per_round, draft_bytes)
+                                       width, tokens_per_round, draft_bytes, per_pass)
         level["drafted_ceiling"] = ({k: floor.get(k) for k in ("ceiling_tps", "bound", "step_ms", "draft_ms", "round_ms",
                                                                "tokens_per_round", "width", "basis", "unmeasured")}
                                     if floor else None)
@@ -496,7 +496,7 @@ def run_concurrency(engine, info, prepared, protocol, result, required, log, fit
         # A drafting engine that states no width has no drafted ceiling (None): drafted_floor says what is missing.
         width = (int(info["draft_width"]) if info.get("draft_width") else None) if info.get("speculative") else 0
         drafted_levels(out, terms, bandwidth_gbs, tflops, host, width, pool_tokens_per_round(result, prompts) if width
-                       else None, info.get("draft_bytes_per_step") or draft_bytes)
+                       else None, info.get("draft_bytes_per_step") or draft_bytes, info.get("drafts_per_pass") or 1)
     for clients, level in out["levels"].items():
         if int(clients) >= 2 and level["speedup"]:
             log(f"concurrency {clients}: {level['speedup']:.2f}x one client's aggregate"

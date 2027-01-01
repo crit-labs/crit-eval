@@ -40,6 +40,15 @@ class StartTests(unittest.TestCase):
         self.assertFalse(over_budget({"seconds": WARM_BUDGET_SECONDS + 1, "cold": True}))
         self.assertTrue(over_budget({"seconds": WARM_BUDGET_SECONDS + 1, "cold": False}))
 
+    def test_a_start_with_a_budget_of_its_own_is_held_to_it(self):
+        core = {**CORE, "file_bytes": 63 << 30, "budget_seconds": 77.0}   # tens of GiB of experts to read
+        found = start_of(Engine({"load": {"start": core}}), 65_000.0)
+        self.assertEqual((found["budget_seconds"], found["file_bytes"]), (77.0, 63 << 30))
+        self.assertFalse(over_budget(found))
+        self.assertTrue(start_text(found).endswith("within the 77 s warm budget"))
+        self.assertTrue(over_budget({**found, "seconds": 78.0}))
+        self.assertEqual(status._start_kpi({"start": found})["budget_seconds"], 77.0)
+
     def test_the_text_names_the_longest_phases_and_plugins_and_the_budget(self):
         found = start_of(Engine({"load": {"start": CORE}}), 41_000.0)
         self.assertEqual(start_text(found), "41.0 s warm (plugins 31.0 s, warm 6.0 s, open 4.0 s, model-template "

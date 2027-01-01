@@ -15,14 +15,14 @@ TURN_OFF = ("start the server with its prompt cache off (vLLM: --no-enable-prefi
 
 
 def judge(found, rule):
-    """{"status", "new_ms", "repeated_ms"} of a probe's times: reused when the repeats' median is at most `share` of the
-    fastest new prompt and at least `least_ms` sooner; unclear when new prompts come back within `clear_ms`, too soon to
-    tell a cache from a fast prefill; else none."""
+    """{"status", "new_ms", "repeated_ms"} of a probe's times: unclear when new prompts come back within `clear_ms`, too
+    soon to tell a cache from a fast prefill whatever the repeats took; reused when the repeats' median is at most
+    `share` of the fastest new prompt and at least `least_ms` sooner; else none."""
     new, repeated = min(found["new_ms"]), metrics.median(found["repeated_ms"])
-    if repeated <= rule["share"] * new and new - repeated >= rule["least_ms"]:
-        status = "reused"
+    if new < rule["clear_ms"]:
+        status = "unclear"
     else:
-        status = "unclear" if new < rule["clear_ms"] else "none"
+        status = "reused" if repeated <= rule["share"] * new and new - repeated >= rule["least_ms"] else "none"
     return {"status": status, "new_ms": new, "repeated_ms": repeated}
 
 

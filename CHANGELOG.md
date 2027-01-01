@@ -9,6 +9,59 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.10.7] - 2027-01-01
+
+### Overview
+
+crit-eval 0.10.7 asks every model all six speed cases. Where a model's chat template or tokenizer kept `agent-long` out, the
+case is now fitted to it, so its scores cover every case and do not compare with its earlier partial ones. No other model's
+scores move. The protocol is crit-eval-v0.10.7, in the 0.10 series.
+
+Limits are right for drafters that fill a block in one pass: they were charged a pass a draft, and an engine could measure
+above its limit. A round that does not certify can carry the fixed texts' scores of an earlier round of the same engine, and
+the reference of a large checkpoint goes on where it was stopped. crit-eval 0.10.7 ships with crit 0.37.0 and needs
+crit-core and crit-models 0.37.0 or later.
+
+### Added
+
+- Every model is asked `agent-long`. Where a chat template renders its conversation past 14,336 tokens (Inkling-2-Mini:
+  15,909), the last file reads the request does not name are left out; where a tokenizer writes its text in too few tokens
+  (NemoChonk, GLM-5.3-Flash), the document goes on with the suite's long document. The result says so (`speed_fitted`,
+  protocol `speed.fitted_cases`). The case left out of such a model's scores until now is in them, so a new result does not
+  compare with an earlier partial one. Models the case fitted keep their prompts and scores; their data stays valid.
+- A staged round that does not certify can carry the fixed texts' scores of an earlier round of the same engine
+  ([carried scores](docs/README.md#carried-scores)): `crit run eval` names the engine and the round. The result says which
+  scores it carried and from where. No measurement and no score changes.
+- `pair` among the prompt activations an engine may declare: each activation row as the sum of two in the stored format,
+  priced at half that format's rate. No measurement and no score changes.
+
+### Fixed
+
+- The decode limits count a block drafter's passes, not its drafts. A drafter that fills a block of 15 in one pass was
+  charged 15 passes a round, so an engine could measure above its limit (325 tok/s against 284). The engine says how many
+  drafts a pass yields (`drafts_per_pass`, 1 where it does not). This covers the speed of light, the best widths, the gaps,
+  long contexts and the concurrency goal. No measurement and no score changes.
+- The quality line prints each worst figure with the limit of the set it is over, and names the p99's set. It printed the
+  quality mode's limit (4.0) where the set was judged by its own (6.2, with the checkpoint's allowance).
+- An engine that gives a text's token no probability (a head over a part of the vocabulary) is scored and fails its budget.
+  Its perplexity overflowed (`OverflowError: math range error`) and ended the run.
+- `crit eval reference` scores a model whose own code holds its experts as buffers in their stored codes (NemoChonk): the
+  whole model's experts went to the device at once and the reference stopped, and building it took their size in host
+  memory (52 GB, now 6.5 GB at the peak).
+- The 16-bit baseline keeps in FP32 the modules the model class keeps there (a router beside 16-bit experts), as
+  transformers loads them. It held them in 16 bits too, which is not how the model runs in 16 bits. Reported, not judged:
+  no score or gate moves.
+- The check for unreported prompt reuse no longer refuses a server that answers new prompts within 20 ms. There a few
+  milliseconds of scatter look like a cache, so the result says `unclear`, as the protocol does; a repeat 10 ms sooner
+  stopped the run.
+- Retrieval gives a model that always thinks its 128 reasoning tokens in process too, as it did behind a server: an
+  engine opened from its package had 64 tokens for thinking and answer together at the 4,096-token point. Needs the
+  crit-core that ends reasoning at a budget in Eval's adapter; with an older one the requests stay as they were.
+- `crit eval reference` keeps what it scored when it is stopped. A checkpoint of more than 32 GiB is scored in four parts,
+  each stored when it is done, and the next run goes on after the last one. The scores are the same bits.
+- A warm start is held to the budget its engine gives it (crit-core's `load.start.budget_seconds`, longer for a start that
+  reads tens of GiB), not to 30 seconds whatever it has to read. The start is still reported and never judged.
+
 ## [0.10.6] - 2026-12-29
 
 ### Overview

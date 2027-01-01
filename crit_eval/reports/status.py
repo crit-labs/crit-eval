@@ -39,8 +39,8 @@ from .. import load_json, protocol_series, protocol_version
 from ..quality import fixed
 from . import generality, metrics
 from ..run.forks import describe, near_ties
-from ..run.start import WARM_BUDGET_SECONDS, over_budget, start_text
-from ..limits.ceiling import best_rates
+from ..run.start import budget_of, over_budget, start_text
+from ..limits.ceiling import PASSES, best_rates
 
 # Shown when served and scored log-probabilities of the same tokens differ: the usual cause in a speculative engine.
 HONESTY_HINT = ("a usual cause: a token's arithmetic depends on how many tokens its decode step holds (plain steps, "
@@ -597,8 +597,10 @@ def _quality_kpi(quality, thresholds):
             "worst_ppl_ratio": worst["ppl_ratio"][0], "worst_ppl_ratio_set": worst["ppl_ratio"][1],
             "lowest_top1": lowest_top1[0], "lowest_top1_set": lowest_top1[1],
             "budget_used": used[0], "budget_used_set": used[1],
-            "limits": {"kld_mean": thresholds.get("kld_mean_max"), "kld_p99": thresholds.get("kld_p99_max"),
-                       "ppl_ratio": thresholds.get("ppl_ratio_max")}}
+            # Each worst figure's limit is its own set's: a set judged with an allowance, or by other limits than the
+            # mode's, passes or fails by those.
+            "limits": {key: ((sets.get(name) or {}).get("limits") or thresholds).get(f"{key}_max")
+                       for key, (_, name) in worst.items()}}
 
 
 def _quality_kpis(quality, thresholds):
@@ -672,7 +674,8 @@ def _render_activations(a, stored):
     lines = [f"  prefill by prompt activations of the {' and '.join(groups)} matrices: ceilings "
              + ", ".join(f"{name} {_num(row['ceiling_score'], ',.0f')}" for name, row in modes.items()) + " tok/s"
              + "; TTFT floors " + ", ".join(f"{name} {_num(row['ttft_floor_ms'], ',.0f')}" for name, row in modes.items())
-             + " ms (rates " + ", ".join(sorted({f"{r['rate']} {r['tflops']:,.0f}" for row in modes.values()
+             + " ms (rates " + ", ".join(sorted({f"{r['rate']} {r['tflops']:,.0f}" for name, row in modes.items()
+                                                if name.removesuffix(headroom.REENCODED_SUFFIX) not in PASSES
                                                 for r in row["rates"].values() if r.get("tflops")})) + " TFLOPS)"]
     own = a.get("declared")
     if own:
@@ -913,11 +916,11 @@ def _start_kpi(result):
     found = result.get("start")
     if not found:
         return None
-    return {**found, "budget_seconds": WARM_BUDGET_SECONDS, "over_budget": over_budget(found)}
+    return {**found, "budget_seconds": budget_of(found), "over_budget": over_budget(found)}
 
 
 def _render_start(s):
-    return [f"  start    {start_text(s, s.get('budget_seconds') or WARM_BUDGET_SECONDS)} (reported, not judged)"]
+    return [f"  start    {start_text(s)} (reported, not judged)"]
 
 
 def _render_energy(e):
@@ -1386,6 +1389,8 @@ def build(result, protocol, baseline=None):
               "clock_problem": ((result.get("timing") or {}).get("clock") or {}).get("problem"),
               # A server that scores no fixed text (crit_eval.run.quality_checks.SPEED_ONLY): a baseline's speed.
               "speed_only": bool(engine.get("served") and engine.get("scores") is False),
+              # The quality texts whose scores an earlier round of the same engine measured (crit_eval.run.carry)
+              "carried": _carried(result.get("quality") or {}),
               "notes": notes, "profile": result.get("profile"),
               "stop_record_headroom": stop_record_headroom(result, baseline if comparable and comparable["comparable"] else None)}
     if baseline:
@@ -1648,6 +1653,12 @@ def _drawn(heldout):
     return f"; prompts at {min(shares):.0%}-{max(shares):.0%} of their lengths (jitter seed {heldout['jitter_seed']})"
 
 
+def _carried(quality):
+    """{texts, journals} of the scores the quality part carried from earlier rounds, None where it carried none."""
+    rows = quality.get("carried")
+    return {"texts": len(rows), "journals": sorted({r["from"]["journal"] for r in rows})} if rows else None
+
+
 def render(status):
     k = status["kpis"]
     d, p, t = headline_decode(k), k["prefill"], k["ttft"]
@@ -1657,7 +1668,10 @@ def render(status):
         (["SPEED ONLY: the server scores no fixed text, so its quality is unmeasured and may differ from the "
           "checkpoint's"] if status.get("speed_only") else []) + \
         ([f"CLOCK: {status['clock_problem']}"] if status.get("clock_problem") else []) + \
-        ([f"profile: {status['profile']}"] if status.get("profile") else []) + [
+        ([f"profile: {status['profile']}"] if status.get("profile") else []) + \
+        ([f"CARRIED: the scores of {status['carried']['texts']} quality texts are an earlier round's of this engine ("
+          + ", ".join(status["carried"]["journals"]) + "); everything else was measured in this round"]
+         if status.get("carried") else []) + [
         "gates: " + " · ".join(f"{g['name']} {marks[g['state']]}" for g in status["gates"])]
     for g in status["gates"]:
         if g["state"] != "pass":
@@ -1875,7 +1889,7 @@ def _rest_lines(status, p, t, e):
             "evidence") == "development" else ""
         lines.append(f"  quality  {'pass' if kld['passed'] else 'FAIL'}{evidence}: {used}worst KLD mean {kld['worst_mean']:.1e} "
                      f"({kld['worst_mean_set']}, limit {kld['limits']['mean']}), p99 {kld['worst_p99']:.1e} "
-                     f"(limit {kld['limits']['p99']}), {_ppl_text(ppl)}, top-1 {kld['lowest_top1']:.3f}")
+                     f"({kld['worst_p99_set']}, limit {kld['limits']['p99']}), {_ppl_text(ppl)}, top-1 {kld['lowest_top1']:.3f}")
         lines += _render_attribution(kld.get("attribution"), kld.get("budget_used_set"))
     else:
         lines.append("  quality  unmeasured")

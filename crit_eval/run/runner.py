@@ -8,7 +8,7 @@ from .. import (CONTRACT, EVAL_DIR, RAM_HEADROOM_GIB, VRAM_HEADROOM_GIB, __versi
                 portable_path, write_json, prefill_cases)
 from ..quality import fixed
 from ..limits import headroom
-from . import energy, host, journal
+from . import carry as carrying, energy, host, journal
 from ..reports import status
 from ..limits.batched import batch_terms
 from ..limits.ceiling import best_rates, model_ceiling, model_config
@@ -113,7 +113,7 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
         abort_disturbed=True, url=None, served_model=None, requested_context=None, context_basis=None, profile=None,
         chat_template=None, attribute_drift=False, adaptive_sampled=False, quality_mode=fixed.DEFAULT_QUALITY_MODE,
         stage=None, certify=False, budget_seconds=None, journaled=True, resume=None, identity=None, jitter_seed=None,
-        package=None, baseline_package=None):
+        package=None, baseline_package=None, scores_key=None, carry=None):
     """adapter: the eval-v1 adapter file, or an object that opens engines as an adapter module does
     (create_eval_engine), its `server` naming them in the result (crit run eval serves a candidate per engine); with
     url instead, the engine behind that OpenAI-compatible server (crit_eval.run.chat), served_model naming its model.
@@ -169,6 +169,10 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     makes two rounds the same measurement, beside the data, protocol, adapter and options this run records; a
     resumed journal's must be the same. A round that stops (interrupted, failed, a disturbed device, a hung engine)
     writes what it measured to `out`, marked aborted, and its journal's end.
+    scores_key: everything the engine's scores depend on beside the texts, from a caller that knows (crit run eval):
+    kept in the journal, so a later round of the same engine may carry them. carry: the journal of such an earlier round,
+    whose scores a staged run that does not certify takes where nothing they depend on changed (crit_eval.run.carry);
+    None measures everything.
     jitter_seed: the seed that draws the held-out prompts' and the curve's lengths (protocol jitter; crit eval run
     --jitter-seed): a new one per run by default, the resumed journal's when resuming; the result records it and
     every length it drew."""
@@ -261,6 +265,8 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
     result = {
         "contract": CONTRACT, "protocol": protocol["protocol"], "profile": profile, "label": label,
         "speed_unmeasurable": unmeasurable,
+        # the cases prepare fitted to the model's template and tokenizer (fitted_prompt), and how
+        "speed_fitted": {case["id"]: case["fitted"] for case in prepared["speed"] if case.get("fitted")},
         "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "crit_eval_version": __version__,
         "model_sha256": prepared["model"]["sha256"], "suite_sha256": prepared["suite_sha256"],
@@ -328,7 +334,14 @@ def run(adapter, model, data, out, config=None, parts=PARTS, warmups=None,
                       "jitter_seed": jitter["seed"],
                       "packages": [package_facts(p)["manifest_sha256"] if p else None for p in (package, baseline_package)],
                       **({"caller": identity} if identity else {})}
-    written = journal.Journal(journal.path_for(out), round_identity, resume, log) if journaled else None
+    scores = carrying.identity(scores_key, result["model_sha256"], required, config)
+    kept = None
+    if journaled and "quality" in parts and staged is not None and not staged["certify"]:
+        kept = carrying.choose(carry, resume, scores, prepared, protocol["quality"]["top_k"], log)
+    elif carry is not None:
+        log("carry: a certified, full or profile run, one without a journal or without the quality part "
+            "carries nothing")
+    written = (journal.Journal(journal.path_for(out), round_identity, resume, log, scores, kept) if journaled else None)
     try:
         with written or _nothing():
             times = PartTimes() if written is not None else times   # the round's clock starts with its journal
@@ -881,6 +894,11 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
                                  "skipped": {}, "estimate": None}
     result["context"]["certified"] = certify
 
+    def carried():
+        """The texts whose scores the round carries (crit_eval.run.carry) and so asks no request for."""
+        round_ = journal.active()
+        return round_.carry.texts if round_ is not None and round_.carry else ()
+
     def elapsed():
         return journal.clock() - times.started
 
@@ -905,10 +923,14 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
              "lower_context": "context", "history_again": "history"}
     # Quality texts an engine cannot score, or nothing can judge, take no time: the budget keeps none for them.
     scoring = reference_scores is not None and callable(getattr(engine, "score", None))
-    planned = {stage: {name: rows for name, rows in found.items() if owner.get(name, name) in parts
-                       and (scoring or name != "quality")}
-               for stage, found in stage_requests(prepared, protocol, required, info, settings, sampled, shared,
-                                                  heldout, lower, certify).items()}
+
+    def plan():
+        return {stage: {name: rows for name, rows in found.items() if owner.get(name, name) in parts
+                        and (scoring or name != "quality")}
+                for stage, found in stage_requests(prepared, protocol, required, info, settings, sampled, shared,
+                                                   heldout, lower, certify, carried()).items()}
+
+    planned = plan()
 
     def expected(rows, measured=None):
         """Seconds requests `rows` are expected to take at the rates this engine measured so far (measured: the speed
@@ -991,7 +1013,8 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
         first, total = [], 0.0
         tail = expected(planned[1].get("history_again", [])) or 0.0
         for name in quality_sets(prepared, short):
-            need = expected(quality_rows(prepared, protocol, info, [name])) if scoring and budget is not None else None
+            need = (expected(quality_rows(prepared, protocol, info, [name], carried()))
+                    if scoring and budget is not None else None)
             if need is not None and elapsed() + total + need + tail > budget:
                 over[name] = (f"over budget: about {duration(need)} with "
                               f"{duration(max(0.0, budget - elapsed() - total - tail))} left")
@@ -1012,6 +1035,7 @@ def _staged(result, engine, info, module, prepared, protocol, parts, log, contin
             result["quality"] = {"status": "unsupported", "over_budget": True, "skipped": over,
                                  "reason": "no quality set fits what stage 1 left of the budget"}
         stopped = result["quality"].get("stopped_early")
+        planned = plan()   # the first text's score decides whether the round carries the others (journal.Journal)
     later = [*over, *later]   # a set stage 1 had no room for is scored with stage 2's
 
     found = rates(observations(engine, result, protocol))

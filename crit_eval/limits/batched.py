@@ -23,7 +23,7 @@ a single pass; engines that speculate decode more than a token per row per step,
 fixed decode denominator does."""
 import math
 
-from .ceiling import canvas_tokens, matmul_flops_by_role, model_config, summed, weight_files
+from .ceiling import canvas_tokens, draft_steps, matmul_flops_by_role, model_config, summed, weight_files
 from .context import weight_split
 from .schemes import quantization_of
 from .tensors import tensor_role
@@ -164,9 +164,9 @@ def step_basis(terms):
 
 
 def drafted_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, width=0, tokens_per_round=None,
-                  draft_bytes_per_step=None):
-    """The floor of one batched round of an engine that drafts (protocol concurrency.ceiling, the goal's limit): width
-    draft steps, each reading the draft layers' bytes once for every row, then a verify pass of `rows` rows of width + 1
+                  draft_bytes_per_step=None, drafts_per_pass=1):
+    """The floor of one batched round of an engine that drafts (protocol concurrency.ceiling, the goal's limit): its
+    draft steps (one for each drafts_per_pass of its width), each reading the draft layers' bytes once for every row, then a verify pass of `rows` rows of width + 1
     columns each (step_floor with columns), every row emitting tokens_per_round tokens, the run's own measured count
     (as the single-stream decode ceiling takes this drafter's acceptance). {**step_floor's, "draft_ms", "round_ms",
     "tokens_per_round", "ceiling_tps" (rows x tokens per round over the round), "basis"}, or (None, missing). An engine
@@ -183,7 +183,7 @@ def drafted_floor(terms, rows, context, bandwidth_gbs, tflops, host=None, width=
     found, missing = step_floor(terms, rows, context, bandwidth_gbs, tflops, host, columns=width + 1)
     if missing or lacking:
         return None, missing + lacking
-    draft = width * draft_bytes_per_step / (bandwidth_gbs * 1e9) * 1000
+    draft = draft_steps(width, drafts_per_pass or 1) * draft_bytes_per_step / (bandwidth_gbs * 1e9) * 1000
     round_ms = found["step_ms"] + draft
     return {**found, "draft_ms": draft, "round_ms": round_ms, "tokens_per_round": tokens_per_round, "width": width,
             "ceiling_tps": rows * tokens_per_round / round_ms * 1000 if round_ms else None,
