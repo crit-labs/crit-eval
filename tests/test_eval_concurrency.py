@@ -769,6 +769,9 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertAlmostEqual(found["draft_ms"], 5 * 1e9 / 1e12 * 1000)
         self.assertAlmostEqual(found["round_ms"], verify["step_ms"] + found["draft_ms"])
         self.assertAlmostEqual(found["ceiling_tps"], 4 * 3.5 / found["round_ms"] * 1000)
+        block, _ = batched.drafted_floor(self.DENSE, 4, 1000, 1000.0, rates, width=5, tokens_per_round=3.5,
+                                         draft_bytes_per_step=1e9, drafts_per_pass=5)
+        self.assertAlmostEqual(block["draft_ms"], 1e9 / 1e12 * 1000)   # a block drafter's one pass
         self.assertGreater(found["ceiling_tps"], step["ceiling_tps"])   # drafts lift the limit a speculating engine beats
         # Without what prices a drafting round, no ceiling: never the one-token one in its place.
         self.assertEqual(batched.drafted_floor(self.DENSE, 4, 1000, 1000.0, rates, width=None)[0], None)

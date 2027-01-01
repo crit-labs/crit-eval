@@ -535,6 +535,24 @@ requests answered and live, `diverged`). The request history and the follow-up c
 first requests from the journal and its last from the engine loaded after it, so they also compare two loads of the
 same engine. `crit eval journal R.journal.jsonl` says how far a round got; `--no-journal` writes none.
 
+### Carried scores
+
+A staged round that does not certify can take the fixed texts' scores from the journal of an earlier round
+([carry.py](../crit_eval/run/carry.py)). They follow from the engine's arithmetic alone; everything else (every speed, the
+memory, the request history, the long context, the honesty check's replies and rescores) is measured in every round.
+`crit_eval.run.runner.run` takes `scores_key`, which names everything the engine's scores depend on, and `carry`, the
+earlier journal; `crit run eval` gives both, and `crit eval run` carries nothing. A score is carried only where
+
+- the earlier round completed, and its journal names the same `scores_key`, crit-eval code (every file of it), model
+  identity, context and adapter configuration;
+- the text's request is the same: its tokens and the alternatives asked;
+- this round's engine, asked for the first such text, scores it as the earlier round did, bit for bit.
+
+Otherwise every text is scored, and the log says why. Carried scores are judged again by the round's own reference, mode and
+budget. The result lists each one with the round that measured it (`quality.carried`: the journal, its SHA-256, when, and
+the caller's identity), the journal marks its line `carried`, and the summary says `CARRIED:`. A certified round, a full
+one (`--stage full`) and a profile carry nothing.
+
 ## Protocol versions
 
 Every prepared data directory and result records the protocol it ran under, `protocol` in
@@ -544,6 +562,7 @@ series, and a baseline compares only with results of its prepared data, suite an
 
 | Protocol | crit-eval releases | What it brought |
 | --- | --- | --- |
+| `crit-eval-v0.10.7` | 0.10.7 | A long speed case is [fitted](MEASUREMENTS.md#speed) to a model whose chat template or tokenizer kept it out; no other model's score moves |
 | `crit-eval-v0.10.6` | 0.10.6 | A server that [reuses prompts without reporting it](#setting-up-the-server) is refused. The [generality gate](MEASUREMENTS.md#held-out-prompts-and-generality) measures the baseline again beside the candidate; a result from before it keeps its verdict, named as the old rule's. No score moves |
 | `crit-eval-v0.10.5` | 0.10.5 | Models that write [canvases](MEASUREMENTS.md#canvas-models) are measured; no other model's score moves |
 | `crit-eval-v0.10.3` | 0.10.3, 0.10.4 | A run that names no exactness setting judges in `relaxed` instead of `strict`; results of one setting compare across the series |

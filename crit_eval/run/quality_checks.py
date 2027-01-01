@@ -312,7 +312,7 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
         return {**out, "status": "unsupported",
                 "reason": "the data holds no reference scores: run crit eval reference --model --data first"}
     started, skipped, parts, labels, timings, places = time.time(), {}, {}, {}, [], {}
-    sets, buckets, judged, stopped = {}, {}, 0.0, None
+    sets, buckets, judged, stopped, carried = {}, {}, 0.0, None, []
     order = list(dict.fromkeys(text["set"] for text in prepared["quality"]))
     for set_name in order:
         if stopped is not None:
@@ -326,6 +326,8 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
         for text in texts:
             prompt, continuation = text["prompt_ids"], text["continuation_ids"]
             scored = engine.score(prompt, continuation, rule["top_k"])
+            if scored.get("carried"):   # an earlier round's score of this engine (crit_eval.run.carry)
+                carried.append({"id": text["id"], "from": scored["carried"]})
             if scored.get("timing"):
                 timings.append({"id": text["id"], "positions": len(prompt) + len(continuation) - 1, **scored["timing"]})
             rows = reference[text["id"]]
@@ -404,7 +406,8 @@ def run_quality(engine, info, prepared, protocol, log, reference, thresholds, sp
               **({"honesty": honesty.pop("timing")} if "timing" in honesty else {})}
     return {**out, "status": "scored", "sets": sets, "buckets": buckets, "honesty": honesty,
             "skipped": skipped, "thresholds": thresholds, "passed": passed, "seconds": time.time() - started,
-            "timing": timing, **({"stopped_early": stopped} if stopped else {})}
+            "timing": timing, **({"carried": carried} if carried else {}),
+            **({"stopped_early": stopped} if stopped else {})}
 
 
 def run_attribution(module, model, config, prepared, protocol, log, reference, thresholds, spread, quality, variants,
@@ -591,6 +594,8 @@ def merge_quality(quality, more):
     merged = {**quality, "sets": sets, "buckets": {**quality["buckets"], **more["buckets"]}, "skipped": skipped,
               "seconds": quality["seconds"] + more["seconds"], "timing": timing,
               "passed": all(s["passed"] for s in sets.values()) and honesty.get("passed") is not False}
+    if more.get("carried"):
+        merged["carried"] = quality.get("carried", []) + more["carried"]
     if more.get("stopped_early"):
         merged["stopped_early"] = more["stopped_early"]
     return merged

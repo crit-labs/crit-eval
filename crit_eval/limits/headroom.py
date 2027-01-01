@@ -39,7 +39,7 @@ a fact and never used to weigh one KPI against another.
 
 Long context: crit-eval measures one request at each point of a curve up to the required context (see
 context.py). Each point's round has a floor of its pass floor, with the KV cache read at that
-context, plus the draft steps at their floor; tokens per round as measured. Its decode score is the
+context, plus the draft steps at their floor (a step yields `drafts_per_pass` drafts, 1 by default); tokens per round as measured. Its decode score is the
 geometric mean of decode tok/s over the points against the same mean at the floors, and its time to
 first token the geometric mean over the points against their TTFT floors.
 
@@ -190,13 +190,13 @@ def tokens_at_rate(rate, width):
     return curve
 
 
-def best_width(curves, pass_ms, draft_ms):
+def best_width(curves, pass_ms, draft_ms, per_pass=1):
     """Width maximizing the geometric mean over cases, and that mean (tok/s). pass_ms is one
-    value or one per curve."""
+    value or one per curve; draft_ms a draft step's, which yields per_pass drafts."""
     passes = pass_ms if isinstance(pass_ms, (list, tuple)) else [pass_ms] * len(curves)
     best = (0, None)
     for k in range(len(min(curves, key=len))):
-        score = metrics.geometric_mean([1000 * c[k] / (p + k * draft_ms) for c, p in zip(curves, passes)])
+        score = metrics.geometric_mean([1000 * c[k] / (p + model_ceiling.draft_steps(k, per_pass) * draft_ms) for c, p in zip(curves, passes)])
         if score and (best[1] is None or score > best[1]):
             best = (k, score)
     return best
@@ -355,7 +355,7 @@ def uniform(shares):
 
 def activation_ceilings(result, rates, sources, prefill_cases, evidence=()):
     """Prefill and TTFT ceilings with every quantized matrix group's prompt activations at each format of
-    ceiling.ACTIVATIONS (bf16, fp16_acc, fp8 and stored, the stored-format ceiling), and at the engine's declared
+    ceiling.ACTIVATIONS (bf16, fp16_acc, fp8, stored, the stored-format ceiling, and pair), and at the engine's declared
     prompt_activations; which of them quality evidence shows passing or rules out, and the reachable ceiling: the
     fastest shown to pass. evidence: earlier results of the same model (a baseline) whose quality judged their own
     declared activations, beside this result's; only those judged in this result's quality mode count, since a pass
@@ -454,7 +454,7 @@ def ceiling_label(name):
 
 
 # A quality-preserving engine keeps its prompt activations in 16 bits (quality mode preserve): the fastest of these
-# prices its prompt arithmetic's limits, unless quality shows a faster arithmetic passing.
+# prices its prompt arithmetic's limits, unless quality shows a faster arithmetic passing (pairs of quantized rows too).
 PRESERVE_ACTIVATIONS = ("bf16", "fp16_acc")
 # The prompt activations of the quantized matrices each quality mode admits without quality evidence (the formats
 # activation_ceilings prices): preserve's 16-bit ones; the speed mode admits every one, the stored format's own,
@@ -462,7 +462,7 @@ PRESERVE_ACTIVATIONS = ("bf16", "fp16_acc")
 # matrices stored in 16 bits re-encoded to FP8 (+w8): its starting arithmetic holds every target matrix in 8 bits.
 MODE_ACTIVATIONS = {"preserve": PRESERVE_ACTIVATIONS,
                     "speed": tuple(a + suffix for suffix in ("", REENCODED_SUFFIX)
-                                   for a in ("bf16", "fp16_acc", "fp8", "stored"))}
+                                   for a in ("bf16", "fp16_acc", "fp8", "stored", "pair"))}
 
 
 def quality_mode(result):
@@ -763,27 +763,29 @@ def prefill_terms(result, trace, rates, prefill_cases):
 
 def trace_decode_parts(result, trace):
     """protocol headroom.trace_parts: each decode case's verify pass and draft step from a kernel trace's decode, for an
-    engine that reports neither: GPU time in kernels classed draft over the request's draft steps (rounds times the
-    draft width), the rest over its rounds; with the decode gaps they give apart (decode_gaps), in place of the one for
+    engine that reports neither: GPU time in kernels classed draft over the request's draft steps (rounds times a
+    round's: model_ceiling.draft_steps), the rest over its rounds; with the decode gaps they give apart (decode_gaps), in place of the one for
     draft steps and verify columns together. None when nothing is to be split or the trace cannot."""
     room, info = result.get("headroom") or {}, result.get("engine") or {}
     width, cases = room.get("draft_width") or info.get("draft_width"), room.get("cases") or {}
     if not width or not cases or all(row.get("verify_ms") is not None for row in cases.values()):
         return None
+    per_pass = info.get("drafts_per_pass") or 1
+    steps = model_ceiling.draft_steps(width, per_pass)
     parts = {}
     for case_id, traced in (trace.get("cases") or {}).items():
         decode, rounds = traced.get("decode") or {}, traced.get("rounds")
         if not rounds or not decode.get("terms") or not decode["terms"].get("draft"):
             continue
         draft = decode["terms"]["draft"]
-        parts[case_id] = {"verify_ms": (decode["kernel_ms"] - draft) / rounds, "draft_step_ms": draft / (rounds * width)}
+        parts[case_id] = {"verify_ms": (decode["kernel_ms"] - draft) / rounds, "draft_step_ms": draft / (rounds * steps)}
     if not parts or set(parts) < set(cases):
         return None
     rows = {cid: {**row, **parts[cid]} for cid, row in cases.items()}
     draft_floor = pass_floor_ms(info.get("draft_bytes_per_step"), room.get("bandwidth_gbs") or result.get("bandwidth_gbs"))
     score = decode_suite(result)[1].get("decode_score")
     gaps = [{**g, "detail": g["detail"] + " (kernel trace, GPU time)"}
-            for g in decode_gaps(rows, score, width, draft_floor, room.get("projection"))
+            for g in decode_gaps(rows, score, width, draft_floor, room.get("projection"), per_pass)
             if g["name"].startswith(("draft steps at", "verify pass of"))]
     return {"cases": parts, "gaps": gaps}
 
@@ -889,6 +891,8 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
     that reads more is a decode gap (speed_weights_gap)."""
     decode_speed = decode_speed or speed
     width = info.get("draft_width")
+    per_pass = info.get("drafts_per_pass") or 1   # the drafts one draft step yields: a block drafter's whole block
+    round_steps = model_ceiling.draft_steps(width or 0, per_pass)
     probed_gbs = bandwidth_gbs   # the fixed denominator takes the probe's, never an engine's
     bandwidth_gbs = bandwidth_gbs or info.get("bandwidth_gbs")
     declared = host_pass(info, host_rates)
@@ -940,7 +944,9 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
             if case.get("round_ms"):
                 row["round_over_pass_floor"] = case["round_ms"] / row["pass_floor_ms"]
         measured_samples = [s for s in case.get("samples", []) if not s.get("warmup")]
-        parts = [(s["verify_ms"] / s["rounds"], s["draft_ms"] / (sum(s["drafted"]) if _drafted(s) else s["rounds"] * width))
+        parts = [(s["verify_ms"] / s["rounds"], s["draft_ms"] / (
+                     sum(model_ceiling.draft_steps(d, per_pass) for d in s["drafted"]) if _drafted(s)
+                     else s["rounds"] * round_steps))
                  for s in measured_samples
                  if width and s.get("rounds") and s.get("verify_ms") is not None and s.get("draft_ms") is not None]
         if parts and len(parts) == len(measured_samples):
@@ -1003,17 +1009,17 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
     rounds = [c["round_ms"] for c in cases.values() if c.get("round_ms")]
     draft_ms = info.get("draft_ms")
     if draft_ms is None and width and step_ms and rounds:
-        draft_ms = max(0.0, (metrics.median(rounds) - step_ms) / width)
+        draft_ms = max(0.0, (metrics.median(rounds) - step_ms) / round_steps)
     projection = None
     score = (decode_speed or {}).get("decode_score")
     if curves and step_ms and draft_ms is not None:
-        now_width, now_score = best_width(curves, step_ms, draft_ms)
+        now_width, now_score = best_width(curves, step_ms, draft_ms, per_pass)
         projection = {"draft_ms": draft_ms, "draft_floor_ms": draft_floor,
                       "best_width_now": now_width, "score_at_best_width_now": now_score}
         if floor and draft_floor is not None:
             floors = case_floors if all(case_floors) else floor
-            sol_width, sol_score = best_width(curves, floors, draft_floor)
-            bound_at, bound_score = best_width(bound_curves, floors, draft_floor)
+            sol_width, sol_score = best_width(curves, floors, draft_floor, per_pass)
+            bound_at, bound_score = best_width(bound_curves, floors, draft_floor, per_pass)
             decode_ceiling = max(sol_score, bound_score or 0)
             projection.update(best_width_at_floor=sol_width, speed_of_light_score=sol_score,
                               fraction_of_speed_of_light=score / sol_score if score else None,
@@ -1052,9 +1058,9 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
     if width and cases and not all(row.get("verify_ms") is not None for row in cases.values()):
         missing.append("verify_ms and draft_ms from generate() (separates the draft steps from the verify pass)")
 
-    gaps = decode_gaps(cases, score, width, draft_floor, projection)
+    gaps = decode_gaps(cases, score, width, draft_floor, projection, per_pass)
     gaps += speed_weights_gap(cases, score, info.get("bytes_per_pass"), speed_pass)
-    gaps += acceptance_gaps(cases, score, width, bound_width, step_ms, draft_ms)
+    gaps += acceptance_gaps(cases, score, width, bound_width, step_ms, draft_ms, per_pass)
     if decode_speed is not speed:
         gaps += sampling_gaps(decode_speed, speed, score)
     prefill = prefill_summary(speed, ceiling, tflops, prefill_cases)
@@ -1076,7 +1082,8 @@ def summarize(info, speed, step_ms, bandwidth_gbs, thresholds, ceiling=None, tfl
                             f"{long_context['decode']['fraction_of_ceiling']:.0%} of its ceiling "
                             f"{long_context['decode']['ceiling_score']:.1f}")
     return {
-        "decode_suite": decode_name, "draft_width": width, "bytes_per_pass": info.get("bytes_per_pass"), "bandwidth_gbs": bandwidth_gbs,
+        "decode_suite": decode_name, "draft_width": width,
+        **({"drafts_per_pass": per_pass} if width and per_pass > 1 else {}), "bytes_per_pass": info.get("bytes_per_pass"), "bandwidth_gbs": bandwidth_gbs,
         "host_pass": host,
         # The model's memory tiers on the device (protocol headroom.tiers), and the run's expert cache hit rate.
         "tiers": tiers,
@@ -1098,6 +1105,7 @@ def context_summary(info, context, ceiling, tflops, bandwidth_gbs, draft_floor, 
     and the first token at its floor. priced(rows): a pass's host bytes at the hit rate rows report (summarize's),
     so each point's floor prices its own expert cache hits; the first-token floors take the ceiling's tiers."""
     width = info.get("draft_width") or 0
+    draft_steps = model_ceiling.draft_steps(width, info.get("drafts_per_pass") or 1)
     points, missing, gaps = {}, [], []
     for key, point in sorted(context["points"].items(), key=lambda item: item[1]["context"]):
         if point.get("status") != "measured":
@@ -1111,7 +1119,7 @@ def context_summary(info, context, ceiling, tflops, bandwidth_gbs, draft_floor, 
         if pass_floor is not None:
             pass_floor = max(pass_floor, model_ceiling.canvas_floor_ms(ceiling, tflops, reading) or 0.0)
         if pass_floor is not None and (not width or draft_floor is not None):
-            row["round_floor_ms"] = pass_floor + width * (draft_floor or 0.0)
+            row["round_floor_ms"] = pass_floor + draft_steps * (draft_floor or 0.0)
             row["ceiling_tps"] = (point.get("tokens_per_round") or 1.0) * 1000 / row["round_floor_ms"]
         floor, lacking = model_ceiling.ttft_floor_ms(ceiling, tflops, bandwidth_gbs, point["prompt_tokens"],
                                                     info.get("bytes_per_pass"), kv_bytes_per_token=kv_per_token)
@@ -1149,7 +1157,8 @@ def context_summary(info, context, ceiling, tflops, bandwidth_gbs, draft_floor, 
             saved = (kv_per_token - target) * reading / (bandwidth_gbs * 1e9) * 1000
             floor = 0.0
             if info.get("bytes_per_pass"):
-                floor = pass_floor_ms(info["bytes_per_pass"] + target * reading, bandwidth_gbs, host) + width * (draft_floor or 0.0)
+                floor = pass_floor_ms(info["bytes_per_pass"] + target * reading, bandwidth_gbs, host) + draft_steps * (
+                    draft_floor or 0.0)
             projected = max(r["round_ms"] - saved, floor)
             if projected <= 0:
                 speeds = []
@@ -1191,9 +1200,10 @@ def speed_weights_gap(cases, score, bytes_per_pass, speed_pass):
                        "stored in 16 bits held in FP8"}]
 
 
-def decode_gaps(cases, score, width, draft_floor, projection):
-    """Decode-score gains if one term were at its floor, with everything else as measured."""
-    gaps = []
+def decode_gaps(cases, score, width, draft_floor, projection, per_pass=1):
+    """Decode-score gains if one term were at its floor, with everything else as measured. per_pass: the drafts a draft
+    step yields."""
+    gaps, steps = [], model_ceiling.draft_steps(width or 0, per_pass)
     timed = {cid: row for cid, row in cases.items() if row.get("round_ms") and row.get("decode_tps")}
     if not score or not timed:
         return gaps
@@ -1208,7 +1218,7 @@ def decode_gaps(cases, score, width, draft_floor, projection):
     split = width and all(row.get("verify_ms") is not None and row.get("draft_step_ms") is not None
                           for row in timed.values())
     if split and draft_floor is not None and any(row["draft_step_ms"] > draft_floor for row in timed.values()):
-        gain, factors = _projected_gain(timed, score, lambda cid, row: row["round_ms"] - width * max(
+        gain, factors = _projected_gain(timed, score, lambda cid, row: row["round_ms"] - steps * max(
             0.0, row["draft_step_ms"] - draft_floor))
         if gain and gain > 0:
             gaps.append({"kpi": "decode", "name": "draft steps at their bandwidth floor", "projected_gain": gain,
@@ -1226,14 +1236,14 @@ def decode_gaps(cases, score, width, draft_floor, projection):
                          "case_speedup": factors})
     if not split and width and draft_floor is not None and all(row.get("step_ms") for row in timed.values()):
         def at_floor(cid, row):
-            draft = max(0.0, (row["round_ms"] - row["step_ms"]) / width)
-            return row["round_ms"] - width * max(0.0, draft - draft_floor)
+            draft = max(0.0, (row["round_ms"] - row["step_ms"]) / steps)
+            return row["round_ms"] - steps * max(0.0, draft - draft_floor)
         gain, factors = _projected_gain(timed, score, at_floor)
         if gain and gain > 0:
-            drafts = [max(0.0, (r["round_ms"] - r["step_ms"]) / width) for r in timed.values()]
+            drafts = [max(0.0, (r["round_ms"] - r["step_ms"]) / steps) for r in timed.values()]
             gaps.append({"kpi": "decode", "name": "draft steps and verify columns at the draft floor",
                          "projected_gain": gain,
-                         "detail": f"(round - ordinary step) / width {metrics.median(drafts):.2f} ms vs {draft_floor:.2f} ms "
+                         "detail": f"(round - ordinary step) / {'width' if steps == width else 'draft steps'} {metrics.median(drafts):.2f} ms vs {draft_floor:.2f} ms "
                                    "draft floor; this includes the verify pass's cost beyond an ordinary step",
                          "case_speedup": factors})
     if projection and projection.get("best_width_now") not in (None, width) and projection.get("score_at_best_width_now"):
@@ -1266,16 +1276,16 @@ def sampling_gaps(sampled, greedy, score):
              "projected_gain": gain, "detail": "sampled vs greedy: " + detail, "case_speedup": factors}]
 
 
-def acceptance_gaps(cases, score, width, bound_width, step_ms, draft_ms):
+def acceptance_gaps(cases, score, width, bound_width, step_ms, draft_ms, per_pass=1):
     """A better drafter: later drafts accepted as often as the first, at current pass and draft costs."""
     timed = {cid: row for cid, row in cases.items() if row.get("conditional_acceptance") and row.get("decode_tps")}
     if not score or not width or not timed or not step_ms or draft_ms is None:
         return []
     passes = [row.get("step_ms") or step_ms for row in timed.values()]
-    modeled = metrics.geometric_mean([1000 * row["tokens_by_width"][width] / (p + width * draft_ms)
+    modeled = metrics.geometric_mean([1000 * row["tokens_by_width"][width] / (p + model_ceiling.draft_steps(width, per_pass) * draft_ms)
                                       for row, p in zip(timed.values(), passes)])
     bound_at, bound_score = best_width([tokens_at_rate(row["conditional_acceptance"][0], bound_width)
-                                        for row in timed.values()], passes, draft_ms)
+                                        for row in timed.values()], passes, draft_ms, per_pass)
     if not modeled or not bound_score or bound_score <= modeled:
         return []
     gain = bound_score / modeled - 1

@@ -73,6 +73,8 @@ hook on the official forward that names no model (StreamingReference canary, CAN
 FP32 and kept like the baseline (fixed.CANARIES). A run reports which of them its own limits would pass: a canary that
 passes means the limits are too loose for this model. Reported, never judged.
 """
+import hashlib
+import json
 import math
 import os
 import re
@@ -98,6 +100,9 @@ REFERENCE_VERSION = 3
 GATHERABLE = (None, "fp8", "nvfp4")
 # Positions a fixed text scores through the head at once (a full row of logits per position, in FP64).
 SCORE_ROWS = 512
+# A checkpoint of more bytes than PARTED_BYTES is scored in SCORING_PARTS parts of the texts, each kept beside the
+# scores' folder (its name + PARTS) until all are, so a stopped pass loses its last part at most.
+PARTED_BYTES, SCORING_PARTS, PARTS = 32 << 30, 4, "-parts"
 # The share of the device's memory kept free when a forward that calls its layers out of order
 # (StreamingReference._called_texts) loads another layer: below it, the layers called longest ago are released first.
 # What a chunk of such a text takes beside the layers (its activations, the forward's own per-chunk tensors) lives in
@@ -253,12 +258,34 @@ def recurrences_in_pieces(model, tokens=RECURRENCE_PIECE):
     return found
 
 
+def _kept_in_fp32(model, dtype):
+    """name -> whether transformers keeps that tensor of `model` in FP32 when it loads the model in the 16-bit `dtype`:
+    its class names them (_keep_in_fp32_modules_strict for either dtype, _keep_in_fp32_modules for float16 alone), and
+    its forward computes with them in FP32 (a router beside BF16 experts)."""
+    import re
+    import torch
+    named = set(getattr(model, "_keep_in_fp32_modules_strict", None) or ())
+    if dtype == torch.float16:
+        named |= set(getattr(model, "_keep_in_fp32_modules", None) or ())
+    if not named:
+        return lambda name: False
+    kept = re.compile("|".join(rf"(^|\.){part}($|\.)" for part in sorted(named)))   # as from_pretrained matches them
+    return lambda name: kept.search(name) is not None
+
+
+LAZY_ZEROS = 1 << 20   # bytes from which a skeleton's zero buffer is an untouched mapping
+
+
 @contextmanager
 def _meta_parameters():
     """Build modules with their parameters on the meta device and their buffers real: the checkpoint supplies
     every parameter, while buffers a module computes (rotary frequencies, an embedding's scale) keep their values.
     torch.empty (how modules allocate parameters before initialising them) allocates nothing either, so a table
-    larger than host memory can be declared; a buffer filled from torch.empty stays meta and fails loudly if used."""
+    larger than host memory can be declared; a buffer filled from torch.empty stays meta and fails loudly if used.
+    A large torch.zeros (experts a modeling code registers as buffers in their stored codes) is an untouched mapping,
+    which takes host memory only where it is written: the C allocator fills the ones it reuses."""
+    import mmap
+
     import torch
     from torch.overrides import TorchFunctionMode
     register = torch.nn.Module.register_parameter
@@ -272,6 +299,10 @@ def _meta_parameters():
             kwargs = dict(kwargs or {})
             if func is torch.empty and kwargs.get("device") is None:
                 kwargs["device"] = "meta"
+            if func is torch.zeros and set(kwargs) <= {"dtype"}:
+                like = func(*args, **kwargs, device="meta")
+                if like.nbytes >= LAZY_ZEROS:
+                    return torch.frombuffer(mmap.mmap(-1, like.nbytes), dtype=torch.uint8).view(like.dtype).view(like.shape)
             return func(*args, **kwargs)
     torch.nn.Module.register_parameter = meta
     try:
@@ -617,10 +648,13 @@ class StreamingReference:
             self.skeleton = self._skeleton(whole)
         if self.dtype is not None:
             # The skeleton's (meta) parameters in the dtype, as from_pretrained(dtype=...) builds them: a module that
-            # follows its weight's dtype (an embedding's scale) computes in it.
-            for module in self.skeleton.modules():
+            # follows its weight's dtype (an embedding's scale) computes in it. Those the model class keeps in FP32
+            # beside 16-bit ones (_kept_in_fp32) stay so, here and where their values are read (_tensor).
+            self.fp32 = _kept_in_fp32(self.skeleton, self.dtype)
+            for prefix, module in self.skeleton.named_modules():
                 for key, parameter in list(module._parameters.items()):
-                    if parameter is not None and parameter.is_floating_point():
+                    if (parameter is not None and parameter.is_floating_point()
+                            and not self.fp32(f"{prefix}.{key}" if prefix else key)):
                         module._parameters[key] = torch.nn.Parameter(parameter.to(self.dtype), requires_grad=False)
         if canary == "rope_base":
             self.canary_applies = self._double_rope_base()
@@ -639,10 +673,6 @@ class StreamingReference:
         torch_paths_on_cpu(self.skeleton)
         # A long text's chunked recurrences run in pieces whose intra-chunk decays fit the device (recurrences_in_pieces).
         recurrences_in_pieces(self.skeleton)
-        # The buffers each decoder layer computes when built (rotary frequencies a layer holds itself, as attention
-        # compressors do): a used layer is released to meta, and its next load puts them back (_restore).
-        self.built = [{name: buffer for name, buffer in layer.named_buffers() if not buffer.is_meta}
-                      for layer in self.skeleton.layers]
         self.names = dict(self.skeleton.state_dict(keep_vars=True))
         self.renamed = self._renamed()
         # The decoder's prefix and output head as crit's checkpoint view finds them (crit_models.checkpoint), by
@@ -669,6 +699,11 @@ class StreamingReference:
         # chunked_sink_attention (the modeling code's eager attention in blocks of rows) with eager's.
         self.chunked = CHUNKED_SINKS if _sink_attention(self.skeleton) else CHUNKED
         self.converted, self.members = self._conversions()
+        self._stored_buffers_to_meta()
+        # The buffers each decoder layer computes when built (rotary frequencies a layer holds itself, as attention
+        # compressors do): a used layer is released to meta, and its next load puts them back (_restore).
+        self.built = [{name: buffer for name, buffer in layer.named_buffers() if not buffer.is_meta}
+                      for layer in self.skeleton.layers]
         self.tables = {}
         # Decoder layers' stored tensors by layer, and the read of the next layer under way (Checkpoint.stage).
         self.layer_keys, self.ahead, self.reader, self.host = None, None, None, None
@@ -719,14 +754,15 @@ class StreamingReference:
         hidden = _hidden(args, kwargs)[1]
         return (hidden,) + tuple(out[1:]) if isinstance(out, tuple) else hidden
 
-    def _sixteen(self, tensor, matrix=True):
-        """A decoded tensor as this pass holds it: floating point in the baseline's dtype (as is in FP32), rounded to
-        the coarse grid in the coarse_weights canary where it is a weight matrix (`matrix`, two dimensions or more)."""
+    def _sixteen(self, tensor, matrix=True, name=None):
+        """A decoded tensor as this pass holds it: floating point in the baseline's dtype (as is in FP32, and where the
+        model class keeps the tensor `name` in FP32), rounded to the coarse grid in the coarse_weights canary where it
+        is a weight matrix (`matrix`, two dimensions or more)."""
         if tensor is None or not tensor.is_floating_point():
             return tensor
         if self.canary == "coarse_weights" and matrix and tensor.dim() >= 2:
             tensor = coarse_grid(tensor)
-        return tensor if self.dtype is None else tensor.to(self.dtype)
+        return tensor if self.dtype is None or (name and self.fp32(name)) else tensor.to(self.dtype)
 
     def _conversions(self):
         """({parameter name: (converter, {source pattern: [(base, stored key), ...]})}, {base: [stored keys]}): the
@@ -885,7 +921,7 @@ class StreamingReference:
             else:
                 return None
             tensor = self.checkpoint.fit(key, tensor, value.shape)
-        return self._sixteen(tensor, name.rsplit(".", 1)[-1] == "weight")
+        return self._sixteen(tensor, name.rsplit(".", 1)[-1] == "weight", name)
 
     def _row_keys(self, base, primary, full_rows):
         """The stored keys whose rows make rows of matrix `base` (stored key `primary`): it and its per-row scales
@@ -1180,6 +1216,17 @@ class StreamingReference:
                 if isinstance(value, _StreamedExperts):
                     del module.__dict__[attribute]
                     module._parameters[attribute] = value.placeholder
+
+    def _stored_buffers_to_meta(self):
+        """Put the decoder layers' persistent buffers the checkpoint stores on the meta device, as their parameters are:
+        each layer's load supplies them. Modeling code that holds its experts as buffers in their stored codes would
+        otherwise keep the whole model's experts real, on the host and, once placed, on the device."""
+        for name, value in self.names.items():
+            if isinstance(value, self.torch.nn.Parameter) or value.is_meta or not name.startswith("layers.") \
+                    or not self.checkpoint.has(self._key(name)):
+                continue
+            owner, _, attribute = name.rpartition(".")
+            self.skeleton.get_submodule(owner)._buffers[attribute] = self.names[name] = value.to("meta")
 
     def _place(self, module):
         """Move what `module` holds off the device (buffers it computed) onto it; meta tensors stay meta."""
@@ -1955,8 +2002,60 @@ def logit_multiplier(config):
     return factor
 
 
+def scoring_parts(model):
+    """How many parts store_texts scores the texts of `model` in: a checkpoint of more than PARTED_BYTES takes hours,
+    which a stop must not lose, and each part reads its layers once more, minutes of them. One for a smaller one."""
+    from crit_core.model import open_model
+    try:
+        size = sum(shard.path.stat().st_size for shard in open_model(model).weight_files())
+    except (OSError, ValueError):   # the reference itself says what is wrong with it
+        return 1
+    return SCORING_PARTS if size > PARTED_BYTES else 1
+
+
+def _text_parts(texts, count, chunk):
+    """The text ids of `texts` ({id: (ids, long)}) in at most `count` parts of about as many tokens each. Texts that
+    begin with the same chunk of `chunk` tokens stay together, as score_texts runs what they share once."""
+    alike = {}
+    for name, (ids, long) in texts.items():
+        alike.setdefault((bool(long), tuple(ids[:chunk])), []).append(name)
+    parts = [[] for _ in range(max(1, count))]
+    sizes = [0] * len(parts)
+    for names in sorted(alike.values(), key=lambda names: -sum(len(texts[n][0]) for n in names)):
+        at = sizes.index(min(sizes))
+        parts[at] += names
+        sizes[at] += sum(len(texts[n][0]) for n in names)
+    return [part for part in parts if part]
+
+
+def _scored_in_parts(reference, texts, top_k, valid_vocab, data, model_sha, log, check, layout, store, parts):
+    """_scored for the exact pass, as lists: each part of the texts (_text_parts) is stored beside `store` once it is
+    scored, so a pass that was stopped goes on from its last finished part."""
+    from . import fixed
+    found, groups = {}, _text_parts(texts, parts, PROMPT_CHUNK)
+    for number, names in enumerate(groups, 1):
+        part = {name: texts[name] for name in names}
+        identity = dict(reference.identity(model_sha), **fixed.identity(part, top_k, valid_vocab))
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+        place = f"{store}{PARTS}/{digest}"
+        stored = fixed.load(data, identity, place) if len(groups) > 1 else None
+        if stored is not None:
+            log(f"reference: part {number} of {len(groups)} was scored before this run")
+            rows = {name: tuple([row[key] for row in stored[name]] for key in ("logprob", "top_ids", "top_logprobs"))
+                    for name in names}
+        else:
+            if len(groups) > 1:
+                log(f"reference: part {number} of {len(groups)}: {len(names)} texts")
+            rows = {name: tuple(values.tolist() for values in row) for name, row in _scored(
+                reference, part, top_k, valid_vocab, Path(data) / store / "scratch", log, check, layout).items()}
+            if len(groups) > 1:
+                fixed.write(data, identity, rows, place)
+        found.update(rows)
+    return {name: found[name] for name in texts}
+
+
 def store_texts(reference, texts, top_k, valid_vocab, data, model_sha, log=print, check=lambda: None, spread=None,
-                layout=None, store=STORE, budget=None):
+                layout=None, store=STORE, budget=None, parts=1):
     """Score every fixed text once per identity and store the scores under prepared data folder `data`
     (crit_eval.quality.fixed: each position's target log-probability, top_k ids and their log-probabilities, with the identity:
     the reference's, top_k, valid_vocab and every text's ids). texts: {text id: (ids, long)}. Returns how they were
@@ -1966,7 +2065,8 @@ def store_texts(reference, texts, top_k, valid_vocab, data, model_sha, log=print
     arithmetic perturbed as an engine's would be, and how far that run lands from the stored scores is stored per set
     and path (fixed.write_spread), the spread a run judges those sets against; "spread" says whether it was stored,
     scored or probed (store_spread). store: the scores' folder (crit_eval.quality.fixed STORE). budget: the drift
-    budget the spread's probe is measured against (protocol quality.thresholds)."""
+    budget the spread's probe is measured against (protocol quality.thresholds). parts: how many parts the texts are
+    scored in (scoring_parts); a stopped run's finished parts are read, not scored again."""
     import shutil
     from . import fixed
     identity = dict(reference.identity(model_sha), **fixed.identity(texts, top_k, valid_vocab))
@@ -1975,14 +2075,10 @@ def store_texts(reference, texts, top_k, valid_vocab, data, model_sha, log=print
         out = {"method": "stored", "positions": positions}
     else:
         shutil.rmtree(Path(data) / store, ignore_errors=True)
-        names = list(texts)
         started = time.time()
-        rows = reference.score_texts([texts[name][0] for name in names], top_k, valid_vocab,
-                                     Path(data) / store / "scratch", log=log,
-                                     long={i for i, name in enumerate(names) if texts[name][1]}, check=check,
-                                     **_prompts(reference, names, layout))
-        size = fixed.write(data, identity, {name: (target.tolist(), top.tolist(), values.tolist())
-                                            for name, (target, top, values) in zip(names, rows)}, store)
+        size = fixed.write(data, identity, _scored_in_parts(reference, texts, top_k, valid_vocab, data, model_sha, log,
+                                                            check, layout, store, parts), store)
+        shutil.rmtree(Path(data) / (store + PARTS), ignore_errors=True)
         out = {"method": "scored", "seconds": round(time.time() - started, 1), "positions": positions, "bytes": size}
     if spread and layout:
         out["spread"] = store_spread(reference, texts, top_k, valid_vocab, data, identity, spread, layout, log, check,
@@ -2052,7 +2148,7 @@ def store_spread(reference, texts, top_k, valid_vocab, data, identity, rule, lay
 
 def _scored(reference, texts, top_k, valid_vocab, scratch, log, check, layout):
     """{text id: rows} of `texts` ({id: (ids, long)}) scored by `reference` (score_texts), the long ones with chunked
-    attention, layout {id: (set, prompt tokens)}: every pass after the exact one (the spread's, the allowance's, the
+    attention, layout {id: (set, prompt tokens)}: every pass (the exact one, the spread's, the allowance's, the
     baseline's, a canary's)."""
     names = list(texts)
     rows = reference.score_texts([texts[name][0] for name in names], top_k, valid_vocab, scratch, log=log,
@@ -2292,7 +2388,7 @@ def _score_data(model, data, log=print, check=lambda: None, allowance=True, base
     reference = reference_of(model)
     out = store_texts(reference, texts, top_k, vocab, data, prepared["model"]["sha256"], log=log,
                       check=check, spread=protocol["quality"].get("spread"), layout=layout,
-                      budget=protocol["quality"]["thresholds"])
+                      budget=protocol["quality"]["thresholds"], parts=scoring_parts(model))
     if not (allowance or baseline or canaries):
         return out
     identity = dict(reference.identity(prepared["model"]["sha256"]), **fixed.identity(texts, top_k, vocab))

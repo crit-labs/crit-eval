@@ -138,6 +138,12 @@ def matmul_flops(tensors, file_name="", draft_blocks=(), quantization=None):
     return flops, matrices
 
 
+def draft_steps(width, drafts_per_pass=1):
+    """The draft steps of a round of `width` drafts: one a draft, or one for each drafts_per_pass of them (the engine
+    fact: what one pass of its drafter yields, a block drafter's whole block)."""
+    return -(-int(width) // max(1, int(drafts_per_pass)))
+
+
 def summed(*counts):
     """{key: sum} over dicts of counts."""
     out = {}
@@ -260,12 +266,15 @@ def best_rates(device):
 # The activation formats a quantized matrix's prompt GEMM can take, and the rates (crit_eval.limits.probe keys) each runs at
 # for each stored weight format, the best available one counting: BF16 activations on BF16 tensor cores with FP32
 # accumulation, FP16 activations accumulating in FP16, FP8 activations (FP4 weights times FP8 through kind::f8f6f4, or
-# widened to FP8), and the stored format itself (W8A8, W4A4). Weights stored in BF16 stay at the BF16 rate unless
+# widened to FP8), the stored format itself (W8A8, W4A4), and pairs: each activation row as the sum of two in the stored
+# format, so every weight multiplies twice (PASSES). Weights stored in BF16 stay at the BF16 rate unless
 # re-encoded: their matrices (DENSE) take FP8 only as REENCODED, weights and activations in E4M3 (W8A8).
 ACTIVATIONS = {"bf16": {"fp8": ("bf16",), "nvfp4": ("bf16",)},
                "fp16_acc": {"fp8": ("fp16_acc",), "nvfp4": ("fp16_acc",)},
                "fp8": {"fp8": ("fp8",), "nvfp4": ("fp4_fp8", "fp8"), "bf16": ("fp8",)},
-               "stored": {"fp8": ("fp8",), "nvfp4": ("nvfp4",)}}
+               "stored": {"fp8": ("fp8",), "nvfp4": ("nvfp4",)},
+               "pair": {"fp8": ("fp8",), "nvfp4": ("nvfp4",)}}
+PASSES = {"pair": 2}   # how often such an activation multiplies the weights, where it is not once
 QUANTIZED = ("fp8", "nvfp4")
 DENSE = "bf16"   # the matmul_flops_per_token key of the matrices stored in 16 bits
 REENCODED = {DENSE: {"fp8": 1.0}}   # those matrices re-encoded to FP8 rows (W8A8), as activation shares
@@ -308,7 +317,7 @@ def matmul_rate(tflops, stored, activation=None):
     """(TFLOPS, rate key) a stored format's matrices multiply at with the given activation (ACTIVATIONS; None: the
     stored format's own), the best of the activation's rates; (None, the keys tried) when none was probed."""
     keys = ACTIVATIONS[activation].get(stored, (stored,)) if activation else (stored,)
-    found = [(tflops[key], key) for key in keys if (tflops or {}).get(key)]
+    found = [(tflops[key] / PASSES.get(activation, 1), key) for key in keys if (tflops or {}).get(key)]
     return max(found) if found else (None, keys)
 
 

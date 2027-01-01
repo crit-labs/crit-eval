@@ -26,5 +26,33 @@ class CalledChunkTests(unittest.TestCase):
         self.assertTrue(0 < reference.CALLED_FREE_SHARE < 1)
 
 
+@unittest.skipIf(reference is None, "the reference's dependencies")
+class StoredBufferTests(unittest.TestCase):
+    def test_a_skeletons_large_zero_buffers_are_untouched_mappings(self):
+        import torch
+        with reference._meta_parameters():
+            large = torch.zeros(1024, 1024, dtype=torch.float32)
+            small = torch.zeros(4)
+        self.assertEqual((large.shape, large.dtype, large.device.type), ((1024, 1024), torch.float32, "cpu"))
+        self.assertTrue((large == 0).all() and (small == 0).all())
+        large[0, 0] = 1.0   # ordinary memory: a module may fill it
+        self.assertEqual(large.sum().item(), 1.0)
+
+    def test_only_the_layers_stored_buffers_leave_the_host(self):
+        import torch
+        layer = torch.nn.Module()
+        layer.register_buffer("codes", torch.zeros(4, dtype=torch.uint8))
+        layer.register_buffer("frequencies", torch.ones(4))
+        skeleton = torch.nn.Module()
+        skeleton.layers = torch.nn.ModuleList([layer])
+        skeleton.register_buffer("scale", torch.ones(1))
+        stored = {"model.layers.0.codes", "model.scale"}
+        model = SimpleNamespace(torch=torch, skeleton=skeleton, names=dict(skeleton.state_dict(keep_vars=True)),
+                                checkpoint=SimpleNamespace(has=stored.__contains__), _key=lambda name: "model." + name)
+        reference.StreamingReference._stored_buffers_to_meta(model)
+        self.assertTrue(layer.codes.is_meta and model.names["layers.0.codes"].is_meta)   # its load supplies it
+        self.assertFalse(layer.frequencies.is_meta or skeleton.scale.is_meta)            # computed, or outside the layers
+
+
 if __name__ == "__main__":
     unittest.main()

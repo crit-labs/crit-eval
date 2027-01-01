@@ -50,7 +50,7 @@ from ..quality.prepare import GREEDY_REQUEST, prepared_template, thinking_off, t
 # The engine facts crit serve publishes for crit-eval (crit_core.serving.ENGINE_FACTS), and the capability that lets a
 # request decode plainly. prompt_cache false: the engine keeps no prompt cache (protocol followup).
 FACTS = ("speculative", "plain", "draft_width", "bytes_per_pass", "host_bytes_per_pass", "draft_bytes_per_step",
-         "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "spec_prices")
+         "drafts_per_pass", "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "spec_prices")
 PLAIN_CAPABILITY = "chat-plain-v1"
 # A server that declares it takes crit.prompt_cache false: the request prefills every prompt token, whatever the
 # engine's prompt cache holds. Every request but those that may be served from a cache carries it.

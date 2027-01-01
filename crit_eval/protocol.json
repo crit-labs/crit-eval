@@ -1,5 +1,5 @@
 {
-  "protocol": "crit-eval-v0.10.6",
+  "protocol": "crit-eval-v0.10.7",
   "requests": {
     "timeout": {
       "rule": "an engine behind a server gets no fixed time budget: each request may take floor_seconds plus slack times its expected time from the requests the engine served in this Eval (a prompt of n tokens at most t * max(1, n/m)^2 for a prompt of m tokens that prefilled in t; an output token at context c at most d * max(1, c/k) for one that decoded in d at context k; the tightest bound counts), floor_seconds alone before any; a request past it stops the Eval as hung",
@@ -49,7 +49,8 @@
     "prefill_cases": ["long-summary", "agent-long"],
     "prefill_aggregate": "prefill tok/s = prompt tokens / time to first token; the prefill score is the geometric mean over prefill_cases",
     "ttft_aggregate": "the TTFT score is the geometric mean of the case medians of time to first token in ms, over every case",
-    "unmeasurable_cases": "a speed case whose fixed conversation, rendered by the model's chat template, overflows the case's prompt tokens, or whose whole document under the model's tokenizer is too few tokens to fill them, is not measurable for that model: prepare lists it under speed_unmeasurable with the reason, and the decode, prefill and TTFT scores aggregate over the cases left. Such a result is partial: its status says so first (partial, the cases and why), and it does not compare with a result over another case set (no baseline change is computed between them)",
+    "fitted_cases": "a speed case keeps its prompt tokens under every model's chat template and tokenizer. Where its conversation renders past them, the last file reads its closing request does not name are left out, as few as fit; where its document is too few tokens to fill them, the document goes on with the suite's long document. The result lists such cases and what was done (speed_fitted). A case that fits as the suite holds it is never touched",
+    "unmeasurable_cases": "a speed case that no fitting (fitted_cases) brings to its prompt tokens is not measurable for that model: prepare lists it under speed_unmeasurable with the reason, and the decode, prefill and TTFT scores aggregate over the cases left. Such a result is partial: its status says so first (partial, the cases and why), and it does not compare with a result over another case set (no baseline change is computed between them)",
     "disturbed_spread": 0.25,
     "disturbed": "a speed case whose measured decode speeds spread (max - min over the median) by more than disturbed_spread is measured once more, its warmups included, and the case records the first measurement's disturbance (measured_again): an engine opened again in the same host can settle and then move again while its file-backed pages come back. A case disturbed the second time stops the round: the device was disturbed (quiet rounds recorded at most about 10%); the result keeps what was measured, marked aborted, and has no status. When the case's measured repetitions decoded different replies (output_varies), only repetitions of the same reply are compared, and a case whose replies all differ is not judged disturbed",
     "host_quiet": {
